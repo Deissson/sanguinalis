@@ -35,7 +35,7 @@ if [ ! -d freebsd/sysroot/usr/lib ]; then # 15.0 amd64
 fi
 if [ ! -d freebsd/src ]; then
 	git clone -q --depth 1 --filter=blob:none --sparse -b release/15.0.0 https://github.com/freebsd/freebsd-src freebsd/src
-	git -C freebsd/src sparse-checkout set bin/echo bin/ls bin/sh bin/cat bin/kill bin/test usr.bin/printf sys/kern sys/sys sys/x86/include
+	git -C freebsd/src sparse-checkout set bin/echo bin/ls bin/sh bin/cat bin/kill bin/test bin/pwd usr.bin/printf usr.bin/uname sys/kern sys/sys sys/x86/include
 fi
 "$R/scripts/fixtures.sh"
 echo "toolchain ready: $T"

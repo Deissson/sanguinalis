@@ -1,0 +1,13 @@
+echo "rc: pid $$ on $(uname -srm)"
+ls -la /
+ls /bin | cat
+echo redirected > /tmp/out; echo again >> /tmp/out; cat < /tmp/out
+cd /etc; echo "cwd $(/bin/pwd)"
+i=0; while [ $i -lt 3 ]; do i=$((i+1)); echo "loop $i"; done
+nologin >/dev/null 2>&1; echo "nologin status $?"
+(exit 3); echo "subshell status $?"
+trap 'echo "caught USR1"' USR1; kill -USR1 $$
+echo background & wait; echo "waited $?"
+/bin/nosuch; echo "missing status $?"
+cd /; abi; echo "abi status $?"
+exit 5

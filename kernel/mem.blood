@@ -23,6 +23,7 @@ const BLOCK: u64 = 0xffff
 const EPERM: u64 = 1
 const ENOENT: u64 = 2
 const ESRCH: u64 = 3
+const EINTR: u64 = 4
 const ENOEXEC: u64 = 8
 const EBADF: u64 = 9
 const ECHILD: u64 = 10
@@ -34,6 +35,7 @@ const EISDIR: u64 = 21
 const EINVAL: u64 = 22
 const EMFILE: u64 = 24
 const ENOTTY: u64 = 25
+const EFBIG: u64 = 27
 const ENOSPC: u64 = 28
 const ESPIPE: u64 = 29
 const EPIPE: u64 = 32
@@ -42,7 +44,7 @@ const ENAMETOOLONG: u64 = 63
 const ENOSYS: u64 = 78
 
 /// Free-list + bump physical allocator. The free list is threaded through the free frames.
-struct Frames { next: u64, end: u64, free: u64 }
+@repr(C) struct Frames { next: u64, end: u64, free: u64 }
 
 fn r64(ram: [u8], at: u64) -> u64 { std.bytes.load_u64_le(ram, at) }
 fn r32(ram: [u8], at: u64) -> u64 { std.bytes.load_u32_le(ram, at).to_u64() }

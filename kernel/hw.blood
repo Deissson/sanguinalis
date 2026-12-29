@@ -11,13 +11,13 @@ extern service Hw {
     fn fpu_save(@ptr mut area: [u8]) = "hw_fpu_save";
     fn fpu_load(@ptr area: [u8]) = "hw_fpu_load";
     fn tsc() -> u64 = "hw_tsc";
+    fn cr2() -> u64 = "hw_cr2";
 }
 
 fn puts(s: [u8]) needs { Hw } { for c in s { Hw.putc(c) } }
 
-fn hex(v: u64) needs { Hw } {
-    for i in 0..16u64 {
-        let d = (v >> (60 - i * 4)).to_u8() & 15
-        Hw.putc(if d < 10 { 48 + d } else { 87 + d })
-    }
+fn num(v: u64, base: u64) needs { Hw } {
+    if v >= base { num(v / base, base) }
+    let d = (v % base).to_u8()
+    Hw.putc(if d < 10 { 48 + d } else { 87 + d })
 }

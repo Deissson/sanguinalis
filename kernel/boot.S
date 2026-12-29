@@ -120,11 +120,12 @@ start64:
 	mov $0x47700, %eax              /* clear TF IF DF NT AC in the kernel */
 	xor %edx, %edx
 	wrmsr
-	lea kstate(%rip), %rdi          /* kboot(mut Kernel, mut ram, info, free_from) */
+	lea kstate(%rip), %rdi          /* kboot(mut Kernel, mut ram, info, free_from, kroot) */
 	mov $RAM, %rsi
 	mov $1 << 30, %edx
 	mov %ebp, %ecx
 	mov $PHYS(_end), %r8d
+	mov $PHYS(kpml4), %r9d
 	call kboot
 
 /* Every return to user mode: pop kstate.tf, iretq. */
@@ -259,6 +260,9 @@ fn hw_fpu_save
 	ret
 fn hw_fpu_load
 	fxrstor64 (%rdi)
+	ret
+fn hw_cr2
+	mov %cr2, %rax
 	ret
 fn hw_tsc
 	rdtsc

@@ -24,6 +24,12 @@ test "boot_info finds usable memory, the command line and the initrd" {
     assert boot_info(ram, 0x100, 0x2000)?.end == 0x9000
 }
 
+test "boot_info refuses an initrd outside the RAM window" {
+    let ram = Vec.filled<u8>(0x10000, 0)
+    t_info(mut ram, 0xff00)
+    assert (try boot_info(ram, 0x100, 0x2000)) is .Err(Errno { e: 27 })
+}
+
 test "boot_info refuses a bad magic or no memory" {
     let ram = Vec.filled<u8>(0x10000, 0)
     assert (try boot_info(ram, 0x100, 0x2000)) is .Err(Errno { e: 22 })

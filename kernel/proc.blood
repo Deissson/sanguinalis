@@ -1,0 +1,190 @@
+/// Processes: descriptors, fork/exit, cooperative switching and signal delivery.
+namespace kernel
+
+/// Open-file index behind `fd`.
+fn fd_file(k: Kernel, fd: u64) -> u64 fails { Errno } {
+    let v = if fd < NFD { k.procs[k.cur].fds[fd].to_u64() } else { 0 }
+    if v == 0 { fail Errno { e: EBADF } }
+    v - 1
+}
+
+fn fd_close(mut k: Kernel, mut ram: [u8], fd: u64) fails { Errno } {
+    let fi = fd_file(k, fd)?
+    k.procs[k.cur].fds[fd] = 0
+    k.procs[k.cur].cloexec = k.procs[k.cur].cloexec & ((1 << fd) ^ std.u64.MAX)
+    file_close(mut k, mut ram, fi)
+}
+
+/// Install one more reference to file `fi` at the lowest free descriptor >= `min`.
+fn fd_new(mut k: Kernel, fi: u64, min: u64, cloexec: bool) -> u64 fails { Errno } {
+    let c = k.cur
+    for i in std.num.min(min, NFD)..NFD {
+        if k.procs[c].fds[i] == 0 {
+            k.procs[c].fds[i] = (fi + 1).to_u8()
+            if cloexec { k.procs[c].cloexec = k.procs[c].cloexec | 1 << i }
+            k.files[fi].refs = k.files[fi].refs + 1
+            return i
+        }
+    }
+    fail Errno { e: EMFILE }
+}
+
+/// Open `node` on a fresh description and descriptor.
+fn fd_open(mut k: Kernel, node: u64, mode: u64) -> u64 fails { Errno } {
+    for i in 0..NFILE {
+        if k.files[i].refs == 0 {
+            k.files[i] = File { refs: 0, node, mode, pos: 0 }
+            return fd_new(mut k, i, 0, mode & 0x100000 != 0)?
+        }
+    }
+    fail Errno { e: EMFILE }
+}
+
+fn fork(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errno } {
+    let c = k.cur
+    for n in 0..NPROC {
+        if k.procs[n].state != 0 { continue }
+        let root = frame(mut k.f, mut ram)?
+        try { clone_tree(mut k.f, mut ram, k.procs[c].root, root, 4)? }
+        catch { Errno { e } => { drop_tree(mut k.f, mut ram, root, 4); fail Errno { e } } }
+        wr(mut ram, root + 4088, r64(ram, k.kroot + 4088), 8)
+        save(mut k)
+        k.procs[n] = k.procs[c]
+        k.pids = k.pids + 1
+        k.procs[n].pid = k.pids
+        k.procs[n].ppid = k.procs[c].pid
+        k.procs[n].root = root
+        k.procs[n].pend = 0
+        k.procs[n].tf[RAX] = 0
+        k.procs[n].tf[RFLAGS] = k.tf[RFLAGS] & 0xffff_fffe
+        for fd in k.procs[n].fds { if fd != 0 { k.files[fd.to_u64() - 1].refs = k.files[fd.to_u64() - 1].refs + 1 } }
+        return k.pids
+    }
+    fail Errno { e: EAGAIN }
+}
+const EAGAIN: u64 = 35
+
+/// Terminate the current process with a wait(2) status. pid 1 ends the machine.
+fn exit(mut k: Kernel, mut ram: [u8], status: u64) needs { Hw } {
+    let c = k.cur
+    if k.procs[c].pid == 1 {
+        puts(b"init: status ")
+        num(status, 10)
+        puts(b"\n")
+        Hw.exit((status >> 8 | status & 127).to_u8())
+    }
+    for i in 0..NFD { fd_close(mut k, mut ram, i) ?? () }
+    Hw.cr3(k.kroot)
+    drop_tree(mut k.f, mut ram, k.procs[c].root, 4)
+    k.procs[c].state = ZOMBIE
+    k.procs[c].status = status
+    for i in 0..NPROC {
+        if k.procs[i].ppid == k.procs[c].pid { k.procs[i].ppid = 1 }
+        if k.procs[i].state == RUN && k.procs[i].pid == k.procs[c].ppid { raise(mut k.procs[i], 20) } // SIGCHLD
+    }
+    resched(mut k)
+}
+
+/// Save the live registers into the current thread control block.
+fn save(mut k: Kernel) needs { Hw } {
+    let c = k.cur
+    k.procs[c].tf = k.tf
+    k.procs[c].fs = Hw.fsbase()
+    Hw.fpu_save(mut k.procs[c].fpu)
+}
+
+/// Cooperative round-robin: run the next runnable process (possibly the same one).
+fn resched(mut k: Kernel) needs { Hw } {
+    save(mut k)
+    let n = (k.cur + 1) % NPROC
+    while k.procs[n].state != RUN { n = (n + 1) % NPROC }
+    k.cur = n
+    k.tf = k.procs[n].tf
+    Hw.set_fsbase(k.procs[n].fs)
+    Hw.fpu_load(k.procs[n].fpu)
+    Hw.cr3(k.procs[n].root)
+}
+
+/// Would signal `i + 1` be discarded?
+fn ignored(p: Proc, i: u64) -> bool { p.sig[i].h == 1 || p.sig[i].h == 0 && SIG_IGNORED >> i & 1 != 0 }
+
+/// Queue signal `sig` (1..=32) unless the process ignores it.
+fn raise(mut p: Proc, sig: u64) { if !ignored(p, sig - 1) { p.pend = p.pend | 1 << (sig - 1) } }
+
+/// A synchronous fault: queue `sig`, or die now if it is blocked or ignored.
+fn fault(mut k: Kernel, mut ram: [u8], sig: u64) needs { Hw } {
+    let c = k.cur
+    if k.procs[c].mask >> (sig - 1) & 1 != 0 || k.procs[c].sig[sig - 1].h == 1 { exit(mut k, mut ram, sig) }
+    else { k.procs[c].pend = k.procs[c].pend | 1 << (sig - 1) }
+}
+
+/// Trap-frame word for each mcontext register from mc_rdi (+40) to mc_r15 (+152).
+const MC: [u8; 15] = [10, 11, 12, 13, 9, 8, 14, 5, 4, 7, 6, 3, 2, 1, 0]
+const SIGFRAME: u64 = 976
+
+/// Default action is "ignore" for URG, TSTP, CONT, CHLD, TTIN, TTOU, IO, WINCH and INFO (no job control).
+const SIG_IGNORED: u64 = 0x187e_8000
+
+/// Deliver pending signals to whichever process is about to return to user mode.
+fn signals(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    while true {
+        let c = k.cur
+        let ready = k.procs[c].pend & (k.procs[c].mask ^ std.u64.MAX)
+        if ready == 0 {
+            if k.procs[c].susp != 0 { k.procs[c].mask = k.procs[c].omask; k.procs[c].susp = 0 }
+            return
+        }
+        let i: u64 = 0
+        while ready >> i & 1 == 0 { i = i + 1 }
+        k.procs[c].pend = k.procs[c].pend ^ 1 << i
+        let s = k.procs[c].sig[i]
+        if ignored(k.procs[c], i) { continue }
+        if s.h == 0 { exit(mut k, mut ram, i + 1); continue }
+        try { sendsig(mut k, mut ram, i, s)? } catch { _ => exit(mut k, mut ram, 11) }
+    }
+}
+
+/// Push a `struct sigframe` and enter the handler through the trampoline page.
+fn sendsig(mut k: Kernel, mut ram: [u8], i: u64, s: Sig) needs { Hw } fails { Errno } {
+    let c = k.cur
+    let t = k.scratch
+    std.slice.fill(mut ram[t..t + SIGFRAME], 0u8)
+    wr(mut ram, t, s.h, 8)
+    wr(mut ram, t + 16, if k.procs[c].susp != 0 { k.procs[c].omask } else { k.procs[c].mask }, 8)
+    for j in 0..15u64 { wr(mut ram, t + 40 + j * 8, k.tf[MC[j].to_u64()], 8) }
+    for j in 0..5u64 { wr(mut ram, t + 192 + j * 8, k.tf[RIP + j], 8) }
+    wr(mut ram, t + 232, 800, 8) // mc_len, XMM format, FPU-owned
+    wr(mut ram, t + 240, 0x10002, 8)
+    wr(mut ram, t + 248, 0x20001, 8)
+    Hw.fpu_save(mut ram[t + 256..t + 768])
+    wr(mut ram, t + 768, Hw.fsbase(), 8)
+    wr(mut ram, t + 896, i + 1, 8)
+    if k.tf[RSP] < 0x1000 || k.tf[RSP] >= UMAX { fail Errno { e: EFAULT } }
+    let sp = (k.tf[RSP] - 128 - SIGFRAME) & 0xffff_ffff_ffff_fff0
+    ucopy(mut k.f, mut ram, k.procs[c].root, sp, t, SIGFRAME, true)?
+    k.tf[RDI] = i + 1
+    k.tf[RSI] = if s.flags & 64 != 0 { sp + 896 } else { 0 }
+    k.tf[RDX] = sp + 16
+    k.tf[RSP] = sp
+    k.tf[RIP] = TRAMP
+    k.procs[c].mask = k.procs[c].mask | s.mask | (if s.flags & 16 != 0 { 0 } else { 1 << i })
+    k.procs[c].susp = 0
+    if s.flags & 4 != 0 { k.procs[c].sig[i].h = 0 }
+}
+
+/// sigreturn(2): restore the context a handler was given, forcing user segments and safe flags.
+fn sigreturn(mut k: Kernel, mut ram: [u8], uc: u64) needs { Hw } fails { Errno } {
+    let c = k.cur
+    let t = k.scratch + 16
+    ucopy(mut k.f, mut ram, k.procs[c].root, uc, t, 880, false)?
+    if r64(ram, t + 176) >= UMAX { fail Errno { e: EINVAL } }
+    k.procs[c].mask = r64(ram, t) & UNBLOCKABLE
+    for j in 0..15u64 { k.tf[MC[j].to_u64()] = r64(ram, t + 24 + j * 8) }
+    k.tf[RIP] = r64(ram, t + 176)
+    k.tf[RFLAGS] = r64(ram, t + 192) & 0xcd5 | 2
+    k.tf[RSP] = r64(ram, t + 200)
+    wr(mut ram, t + 240 + 24, r32(ram, t + 240 + 24) & 0xffbf, 4)
+    Hw.fpu_load(ram[t + 240..t + 752])
+}
+/// Every signal but KILL and STOP.
+const UNBLOCKABLE: u64 = 0xffff_ffff_fffe_feff

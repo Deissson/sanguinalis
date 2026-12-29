@@ -1,0 +1,75 @@
+/// All kernel state: one zero-initialised struct handed to the entry points by boot.S.
+namespace kernel
+
+const NPROC: u64 = 16
+const NFD: u64 = 24
+const NFILE: u64 = 64
+const NNODE: u64 = 96
+
+// Trap-frame word indexes (boot.S push order).
+const RBP: u64 = 4
+const RDI: u64 = 10
+const RSI: u64 = 11
+const RDX: u64 = 12
+const RCX: u64 = 13
+const RAX: u64 = 14
+const VEC: u64 = 15
+const ERR: u64 = 16
+const RIP: u64 = 17
+const CS: u64 = 18
+const RFLAGS: u64 = 19
+const RSP: u64 = 20
+const SS: u64 = 21
+
+const RUN: u64 = 1
+const ZOMBIE: u64 = 2
+
+@derive(Copy) @repr(C) struct Sig { h: u64, flags: u64, mask: u64 }
+
+/// Process + its single thread control block (`tf`, `fpu`, `fs`).
+@derive(Copy) @repr(C) @align(16) struct Proc {
+    tf: [u64; 22]
+    fpu: [u8; 512]
+    fs: u64
+    state: u64
+    pid: u64
+    ppid: u64
+    status: u64
+    root: u64
+    brk0: u64
+    brk: u64
+    mtop: u64
+    cwd: u64
+    cloexec: u64
+    pend: u64
+    mask: u64
+    omask: u64 // sigsuspend: the mask to restore, valid while `susp` is set
+    susp: u64
+    fds: [u8; 24] // open-file index + 1; 0 is closed
+    sig: [Sig; 32]
+}
+
+/// Open-file description. `refs == 0` is a free slot.
+@derive(Copy) @repr(C) struct File { refs: u64, node: u64, mode: u64, pos: u64 }
+
+/// ramfs/devfs/pipe inode. `kind` is a dirent d_type (0 = free).
+/// Regular file: contents at physical `base`; `cap == 0` means it still aliases the boot image.
+/// Device: `base` selects null/zero/random/console. Pipe: ring page `base`, `size` written, `cap` read.
+@derive(Copy) @repr(C) struct Node { kind: u64, parent: u64, base: u64, size: u64, cap: u64, len: u64, name: [u8; 32] }
+
+@repr(C) struct Kernel {
+    tf: [u64; 22]
+    procs: [Proc; 16]
+    files: [File; 64]
+    nodes: [Node; 96]
+    f: Frames
+    cur: u64
+    pids: u64
+    kroot: u64   // boot page-table root; entry 511 is shared by every process
+    scratch: u64 // one frame: structs at +0, path at +3072
+    args: u64    // ARGS bytes of exec strings
+    tramp: u64   // signal trampoline frame, mapped R-X in every process
+    rng: u64
+}
+const PATH: u64 = 3072
+const ARGS: u64 = 65536

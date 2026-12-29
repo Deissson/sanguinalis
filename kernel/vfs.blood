@@ -1,0 +1,203 @@
+/// ramfs + devfs in one flat inode table.
+namespace kernel
+
+const FIFO: u64 = 1
+const CHR: u64 = 2
+const DIR: u64 = 4
+const REG: u64 = 8
+const NONE: u64 = 0xffff
+
+const DEV_NULL: u64 = 0
+const DEV_ZERO: u64 = 1
+const DEV_RANDOM: u64 = 2
+const DEV_CONSOLE: u64 = 3
+
+/// Path resolution result: the node (or NONE), its directory, and where its name sits in the path.
+@derive(Copy) struct Walk { node: u64, dir: u64, at: u64, len: u64 }
+
+fn child(nodes: [Node], dir: u64, name: [u8]) -> u64 {
+    if std.slice.eq(name, b".") { return dir }
+    if std.slice.eq(name, b"..") { return nodes[dir].parent }
+    for i in 1..NNODE {
+        let n = nodes[i]
+        if n.kind != 0 && n.parent == dir && std.slice.eq(n.name[0..n.len], name) { return i }
+    }
+    NONE
+}
+
+fn walk(nodes: [Node], from: u64, path: [u8]) -> Walk fails { Errno } {
+    let n = path.len()
+    if n == 0 { fail Errno { e: ENOENT } }
+    let w = Walk { node: if path[0] == 47 { 0 } else { from }, dir: 0, at: 0, len: 0 }
+    let i: u64 = 0
+    while true {
+        while i < n && path[i] == 47 { i = i + 1 }
+        if i == n { return w }
+        if w.node == NONE { fail Errno { e: ENOENT } }
+        if nodes[w.node].kind != DIR { fail Errno { e: ENOTDIR } }
+        let s = i
+        while i < n && path[i] != 47 { i = i + 1 }
+        w = Walk { node: child(nodes, w.node, path[s..i]), dir: w.node, at: s, len: i - s }
+    }
+    w
+}
+
+fn mknode(mut nodes: [Node], dir: u64, name: [u8], kind: u64, base: u64, size: u64) -> u64 fails { Errno } {
+    let n = name.len()
+    if n > 32 { fail Errno { e: ENAMETOOLONG } }
+    for i in 1..NNODE {
+        if nodes[i].kind == 0 {
+            nodes[i].kind = kind
+            nodes[i].parent = dir
+            nodes[i].base = base
+            nodes[i].size = size
+            nodes[i].cap = 0
+            nodes[i].len = n
+            for j in 0..n { nodes[i].name[j] = name[j] }
+            return i
+        }
+    }
+    fail Errno { e: ENOSPC }
+}
+
+/// Boot image (scripts/mkramfs.py): u64 count, then 64-byte entries { path[48], offset, size },
+/// directories first with size == !0; file data is page-aligned so ELF text can be mapped in place.
+fn mount(mut nodes: [Node], ram: [u8], img: u64) fails { Errno } {
+    nodes[0].kind = DIR
+    for i in 0..r64(ram, img) {
+        let at = img + 64 + i * 64
+        let n: u64 = 0
+        while n < 48 && ram[at + n] != 0 { n = n + 1 }
+        let w = walk(nodes, 0, ram[at..at + n])?
+        let size = r64(ram, at + 56)
+        let dir = size == std.u64.MAX
+        mknode(mut nodes, w.dir, ram[at + w.at..at + w.at + w.len], if dir { DIR } else { REG },
+            img + r64(ram, at + 48), if dir { 0 } else { size })?
+    }
+    let dev = mknode(mut nodes, 0, b"dev", DIR, 0, 0)?
+    mknode(mut nodes, dev, b"null", CHR, DEV_NULL, 0)?
+    mknode(mut nodes, dev, b"zero", CHR, DEV_ZERO, 0)?
+    mknode(mut nodes, dev, b"random", CHR, DEV_RANDOM, 0)?
+    mknode(mut nodes, dev, b"urandom", CHR, DEV_RANDOM, 0)?
+    mknode(mut nodes, dev, b"console", CHR, DEV_CONSOLE, 0)?
+    let _ =     mknode(mut nodes, dev, b"tty", CHR, DEV_CONSOLE, 0)?
+}
+
+/// Not cryptographic: xorshift64 seeded from the TSC.
+fn rnd(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+/// Is some open file still using `node` in access mode `mode` (0 read, 1 write)?
+fn has_end(files: [File], node: u64, mode: u64) -> bool {
+    for f in files { if f.refs != 0 && f.node == node && f.mode & 3 == mode { return true } }
+    false
+}
+
+/// Transfer up to `n` bytes between open file `fi` and physical memory at `pa` (one page at most).
+fn node_io(mut k: Kernel, mut ram: [u8], fi: u64, pa: u64, n: u64, out: bool) -> u64 needs { Hw } fails { Errno } {
+    let i = k.files[fi].node
+    let nd = k.nodes[i]
+    let pos = k.files[fi].pos
+    let m = n
+    if nd.kind == REG {
+        if out {
+            if k.files[fi].mode & 8 != 0 { pos = nd.size }
+            if pos >= UMAX { fail Errno { e: EINVAL } }
+            let end = pos + n
+            if end > nd.cap {
+                let cap = (end * 2 + 4095) & ADDR
+                let b = bump(mut k.f, cap / PAGE)?
+                std.slice.copy_within(mut ram, b, nd.base, nd.size)
+                let old: u64 = 0
+                while old < nd.cap { release(mut k.f, mut ram, nd.base + old); old = old + PAGE }
+                nd.base = b
+                nd.cap = cap
+            }
+            if pos > nd.size { std.slice.fill(mut ram[nd.base + nd.size..nd.base + pos], 0u8) }
+            std.slice.copy_within(mut ram, nd.base + pos, pa, n)
+            nd.size = std.num.max(nd.size, end)
+            k.nodes[i] = nd
+        } else {
+            m = std.num.min(n, nd.size - std.num.min(pos, nd.size))
+            std.slice.copy_within(mut ram, pa, nd.base + pos, m)
+        }
+        k.files[fi].pos = pos + m
+    } else if nd.kind == CHR {
+        if out {
+            if nd.base == DEV_CONSOLE { puts(ram[pa..pa + n]) }
+        } else if nd.base == DEV_CONSOLE {
+            m = 0
+            while m < n {
+                let c = Hw.getc()
+                if c < 0 { if m == 0 { fail Errno { e: BLOCK } }; break }
+                if c == 4 { break }
+                ram[pa + m] = if c == 13 { 10 } else { c.to_u8() }
+                m = m + 1
+                if ram[pa + m - 1] == 10 { break }
+            }
+        } else if nd.base == DEV_NULL { m = 0 } else {
+            for j in 0..n { ram[pa + j] = if nd.base == DEV_ZERO { 0 } else { rnd(mut k.rng).to_u8() } }
+        }
+    } else if nd.kind == FIFO {
+        // ring offset of the next byte to write or read, and how much can move now
+        let at = (if out { nd.size } else { nd.cap }) & 4095
+        m = std.num.min(n, if out { PAGE - (nd.size - nd.cap) } else { nd.size - nd.cap })
+        if !has_end(k.files, i, if out { 0 } else { 1 }) && (out || m == 0) {
+            if out { fail Errno { e: EPIPE } }
+            return 0
+        }
+        if m == 0 { fail Errno { e: BLOCK } }
+        m = std.num.min(m, PAGE - at)
+        if out {
+            std.slice.copy_within(mut ram, nd.base + at, pa, m)
+            k.nodes[i].size = nd.size + m
+        } else {
+            std.slice.copy_within(mut ram, pa, nd.base + at, m)
+            k.nodes[i].cap = nd.cap + m
+        }
+    } else { fail Errno { e: EISDIR } }
+    m
+}
+
+/// Drop one reference; the last close of a pipe frees it.
+fn file_close(mut k: Kernel, mut ram: [u8], fi: u64) {
+    k.files[fi].refs = k.files[fi].refs - 1
+    let i = k.files[fi].node
+    if k.files[fi].refs == 0 && k.nodes[i].kind == FIFO && !has_end(k.files, i, 0) && !has_end(k.files, i, 1) {
+        release(mut k.f, mut ram, k.nodes[i].base)
+        k.nodes[i].kind = 0
+    }
+}
+
+/// Fill a FreeBSD 15 `struct stat` at physical `at`.
+fn put_stat(mut ram: [u8], nd: Node, ino: u64, at: u64) {
+    std.slice.fill(mut ram[at..at + STAT], 0u8)
+    wr(mut ram, at + 8, ino + 2, 8)
+    wr(mut ram, at + 16, 1, 8)
+    wr(mut ram, at + 24, nd.kind << 12 | (if nd.kind == CHR { 0o666u64 } else { 0o755 }), 2)
+    wr(mut ram, at + 112, if nd.kind == REG { nd.size } else { 0 }, 8)
+    wr(mut ram, at + 120, (nd.size + 511) / 512, 8)
+    wr(mut ram, at + 128, PAGE, 4)
+}
+const STAT: u64 = 224
+
+/// Next `struct dirent` of directory `dir` at or after index `i`, written to `at`.
+/// Returns (record length or 0, next index).
+fn put_dirent(mut ram: [u8], nodes: [Node], dir: u64, from: u64, at: u64) -> (u64, u64) {
+    for i in from..NNODE {
+        let nd = nodes[i]
+        if i == 0 || nd.kind == 0 || nd.parent != dir { continue }
+        let len = (24 + nd.len + 8) & 0xff8
+        std.slice.fill(mut ram[at..at + len], 0u8)
+        wr(mut ram, at, i + 2, 8)
+        wr(mut ram, at + 8, i + 1, 8)
+        wr(mut ram, at + 16, len | nd.kind << 16 | nd.len << 32, 8)
+        for j in 0..nd.len { ram[at + 24 + j] = nd.name[j] }
+        return (len, i + 1)
+    }
+    (0, NNODE)
+}
