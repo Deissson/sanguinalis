@@ -1,0 +1,300 @@
+namespace kernel
+
+/// Test double for the machine: records console output, serves canned input, remembers MSR/CR3 state.
+struct Machine { out: Vec<u8>, input: Vec<u8>, fs: u64, cr3: u64, cr2: u64, code: u64 }
+service Tap {
+    fn out() -> Vec<u8>
+    fn feed(s: [u8])
+    fn code() -> u64
+    fn set_cr2(v: u64)
+}
+layer FakeHw(): Hw, Tap {
+    let m: std.sync.Shared<std.sync.Mutex<Machine>> = std.sync.Shared.new_mutex<Machine>(Machine { out: [], input: [], fs: 0, cr3: 0, cr2: 0, code: 999 });
+    fn putc(c: u8) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.out.push(c) }) }
+    fn getc() -> i32 { std.sync.Shared.with_mutex<Machine, i32>(m, |mut s: Machine| { (s.input.remove(0) ?? 10u8).to_i32() }) }
+    fn exit(code: u8) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.code = code.to_u64() }) }
+    fn cr3(pa: u64) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.cr3 = pa }) }
+    fn fsbase() -> u64 { std.sync.Shared.with_mutex<Machine, u64>(m, |mut s: Machine| { s.fs }) }
+    fn set_fsbase(v: u64) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.fs = v }) }
+    fn fpu_save(mut area: [u8]) { area[0] = 1 }
+    fn fpu_load(area: [u8]) { let _ = area[0] }
+    fn tsc() -> u64 { 5_000_000_007 }
+    fn cr2() -> u64 { std.sync.Shared.with_mutex<Machine, u64>(m, |mut s: Machine| { s.cr2 }) }
+    fn out() -> Vec<u8> { std.sync.Shared.with_mutex<Machine, Vec<u8>>(m, |mut s: Machine| { std.mem.take(mut s.out) }) }
+    fn feed(d: [u8]) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.input = d.to_vec() }) }
+    fn code() -> u64 { std.sync.Shared.with_mutex<Machine, u64>(m, |mut s: Machine| { s.code }) }
+    fn set_cr2(v: u64) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.cr2 = v }) }
+}
+
+const IMG: u64 = 0x10000
+const TEXT: u64 = 0x200000
+const DATA: u64 = 0x202000
+const RAMSZ: u64 = 0x200000
+
+/// ELF with one R-X page at TEXT and one RW page (8 file bytes, 0x1800 in memory) at DATA.
+fn t_elf(mut ram: Vec<u8>, at: u64) {
+    wr(mut ram, at, 0x09010102464c457f, 8)
+    wr(mut ram, at + 16, 0x003e0002, 4)
+    wr(mut ram, at + 24, TEXT + 0x100, 8)
+    wr(mut ram, at + 32, 64, 8)
+    wr(mut ram, at + 54, 56, 2)
+    wr(mut ram, at + 56, 2, 2)
+    let ph: [u64; 14] = [1 | 5 << 32, 0, TEXT, TEXT, 0x200, 0x200, 4096, 1 | 6 << 32, 0x1000, DATA, DATA, 8, 0x1800, 4096]
+    for i in 0..14u64 { wr(mut ram, at + 64 + i * 8, ph[i], 8) }
+    wr(mut ram, at + 0x1000, 0x1122334455667788, 8)
+}
+
+/// Physical memory holding a boot image: /bin/x (the ELF), /etc/motd, plus boot info at 0x100.
+fn t_boot() -> Vec<u8> {
+    let ram = Vec.filled<u8>(RAMSZ, 0)
+    wr(mut ram, IMG, 4, 8)
+    let put = [(b"bin".to_vec(), 0u64, std.u64.MAX), (b"etc".to_vec(), 0, std.u64.MAX), (b"bin/x".to_vec(), 0x1000, 0x1008), (b"etc/motd".to_vec(), 0x3000, 6)]
+    for i in 0..4u64 {
+        let at = IMG + 64 + i * 64
+        for j in 0..put[i].0.len() { ram[at + j] = put[i].0[j] }
+        wr(mut ram, at + 48, put[i].1, 8)
+        wr(mut ram, at + 56, put[i].2, 8)
+    }
+    t_elf(mut ram, IMG + 0x1000)
+    wr(mut ram, IMG + 0x3000, 0x0a6f6c6c6568, 8) // "hello\n"
+    // start_info: one module, cmdline "/bin/x hi", one usable range
+    wr(mut ram, 0x100, 0x336ec578, 4)
+    wr(mut ram, 0x10c, 1, 4)
+    wr(mut ram, 0x110, 0x200, 8)
+    wr(mut ram, 0x118, 0x300, 8)
+    wr(mut ram, 0x128, 0x400, 8)
+    wr(mut ram, 0x130, 1, 4)
+    wr(mut ram, 0x200, IMG, 8)
+    wr(mut ram, 0x208, 0x4000, 8)
+    let cmd = b"/bin/x hi"
+    for i in 0..cmd.len() { ram[0x300 + i] = cmd[i] }
+    wr(mut ram, 0x408, RAMSZ, 8)
+    wr(mut ram, 0x410, 1, 4)
+    ram
+}
+
+fn t_up(mut k: Kernel, mut ram: Vec<u8>) needs { Hw } fails { Errno } { boot(mut k, mut ram, 0x100, 0x20000, 0x8000)? }
+
+/// Issue one syscall through the trap path; Ok(rax) or Err(errno).
+fn t_sys(mut k: Kernel, mut ram: Vec<u8>, nr: u64, a: [u64; 6]) -> u64 needs { Hw } fails { Errno } {
+    k.tf[VEC] = 0x80
+    k.tf[RAX] = nr
+    k.tf[RDI] = a[0]
+    k.tf[RSI] = a[1]
+    k.tf[RDX] = a[2]
+    k.tf[7] = a[3]
+    k.tf[9] = a[4]
+    k.tf[8] = a[5]
+    trap(mut k, mut ram)
+    if k.tf[RFLAGS] & 1 != 0 { fail Errno { e: k.tf[RAX] } }
+    k.tf[RAX]
+}
+
+/// Put bytes into user memory of the current process.
+fn t_put(mut k: Kernel, mut ram: Vec<u8>, va: u64, s: [u8]) fails { Errno } {
+    for i in 0..s.len() { let pa = user_pa(mut k.f, mut ram, k.procs[k.cur].root, va + i, true)?; ram[pa] = s[i] }
+}
+fn t_u64(mut k: Kernel, mut ram: Vec<u8>, va: u64) -> u64 fails { Errno } {
+    let pa = user_pa(mut k.f, mut ram, k.procs[k.cur].root, va, false)?
+    r64(ram, pa)
+}
+
+test "boot loads init with the FreeBSD start-up contract" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot()
+        t_up(mut k, mut ram)?
+        assert k.tf[RIP] == TEXT + 0x100 && k.tf[CS] == 0x23 && k.tf[SS] == 0x1b
+        let sp = k.tf[RDI]
+        assert sp & 15 == 0 && k.tf[RSP] == sp - 8
+        assert t_u64(mut k, mut ram, sp)? == 2 // argc
+        let hi = t_u64(mut k, mut ram, sp + 16)?
+        assert t_u64(mut k, mut ram, hi)? & 0xffffff == 0x6968
+        assert t_u64(mut k, mut ram, sp + 24)? == 0 && t_u64(mut k, mut ram, sp + 32)? == 0 // argv, envp ends
+        assert t_u64(mut k, mut ram, sp + 40)? == 3 && t_u64(mut k, mut ram, sp + 48)? == TEXT + 64 // AT_PHDR
+        assert t_u64(mut k, mut ram, DATA)? == 0x1122334455667788 && t_u64(mut k, mut ram, DATA + 0x1000)? == 0
+        assert (try t_put(mut k, mut ram, TEXT, b"x")) is .Err(Errno { e: 14 })
+    }
+}
+
+test "files: open, read, seek, stat, copy-up on write" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot()
+        t_up(mut k, mut ram)?
+        t_put(mut k, mut ram, DATA, b"/etc/../etc//motd\0")?
+        let fd = t_sys(mut k, mut ram, 499, [AT_FDCWD, DATA, 2, 0, 0, 0])?
+        assert fd == 3
+        assert t_sys(mut k, mut ram, 3, [fd, DATA + 64, 100, 0, 0, 0])? == 6
+        assert t_u64(mut k, mut ram, DATA + 64)? == 0x0a6f6c6c6568
+        assert t_sys(mut k, mut ram, 3, [fd, DATA + 64, 100, 0, 0, 0])? == 0
+        assert t_sys(mut k, mut ram, 478, [fd, 1, 0, 0, 0, 0])? == 1
+        assert t_sys(mut k, mut ram, 4, [fd, DATA, 1, 0, 0, 0])? == 1
+        assert ram[IMG + 0x3001] == 'e' // the boot image itself is never written
+        assert t_sys(mut k, mut ram, 551, [fd, DATA + 256, 0, 0, 0, 0])? == 0
+        assert t_u64(mut k, mut ram, DATA + 256 + 112)? == 6 && t_u64(mut k, mut ram, DATA + 256 + 24)? & 0xf000 == 0x8000
+        assert t_sys(mut k, mut ram, 6, [fd, 0, 0, 0, 0, 0])? == 0
+        assert (try t_sys(mut k, mut ram, 6, [fd, 0, 0, 0, 0, 0])) is .Err(Errno { e: 9 })
+    }
+}
+
+test "getdirentries lists a directory once" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot()
+        t_up(mut k, mut ram)?
+        t_put(mut k, mut ram, DATA, b"/etc\0")?
+        let fd = t_sys(mut k, mut ram, 5, [DATA, 0, 0, 0, 0, 0])?
+        assert t_sys(mut k, mut ram, 554, [fd, DATA + 512, 512, DATA + 8, 0, 0])? == 32
+        let w = t_u64(mut k, mut ram, DATA + 512 + 16)?
+        assert w & 0xffff == 32 && w >> 16 & 255 == REG && w >> 32 & 0xffff == 4
+        assert t_u64(mut k, mut ram, DATA + 512 + 24)? & 0xffffffff == 0x64746f6d
+        assert t_sys(mut k, mut ram, 554, [fd, DATA + 512, 512, 0, 0, 0])? == 0
+    }
+}
+
+test "console output and ENOSYS trace" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot()
+        t_up(mut k, mut ram)?
+        let _ = Tap.out()
+        t_put(mut k, mut ram, DATA, b"hey\n")?
+        assert t_sys(mut k, mut ram, 4, [1, DATA, 4, 0, 0, 0])? == 4
+        assert (try t_sys(mut k, mut ram, 999, [0, 0, 0, 0, 0, 0])) is .Err(Errno { e: 78 })
+        assert std.slice.eq(Tap.out(), b"hey\nENOSYS 999\n")
+    }
+}
+
+test "fork, pipe, blocking read, exit and wait" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot()
+        t_up(mut k, mut ram)?
+        assert t_sys(mut k, mut ram, 542, [DATA, 0, 0, 0, 0, 0])? == 0
+        let fds = t_u64(mut k, mut ram, DATA)?
+        assert fds == 3 | 4 << 32
+        let kid = t_sys(mut k, mut ram, 2, [0, 0, 0, 0, 0, 0])?
+        assert kid == 2 && k.cur == 0
+        // the parent's read finds an empty pipe, rewinds, and the child runs with fork() == 0
+        let rip = k.tf[RIP]
+        let _ = t_sys(mut k, mut ram, 3, [3, DATA + 64, 16, 0, 0, 0])?
+        assert k.cur == 1 && k.tf[RAX] == 0 && k.procs[0].tf[RIP] == rip - 2
+        t_put(mut k, mut ram, DATA + 64, b"ping")?
+        assert t_sys(mut k, mut ram, 4, [4, DATA + 64, 4, 0, 0, 0])? == 4
+        let _ = t_sys(mut k, mut ram, 1, [7, 0, 0, 0, 0, 0])?
+        assert k.cur == 0 // back in the parent, about to re-execute read
+        k.tf[RIP] = k.tf[RIP] + 2
+        trap(mut k, mut ram)
+        assert k.tf[RAX] == 4 && t_u64(mut k, mut ram, DATA + 64)? == 0x676e6970
+        assert t_sys(mut k, mut ram, 7, [std.u64.MAX, DATA + 128, 0, 0, 0, 0])? == 2
+        assert t_u64(mut k, mut ram, DATA + 128)? == 0x700
+        assert (try t_sys(mut k, mut ram, 7, [std.u64.MAX, 0, 0, 0, 0, 0])) is .Err(Errno { e: 10 })
+    }
+}
+
+test "page faults: lazy memory resumes, wild access is SIGSEGV" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot()
+        t_up(mut k, mut ram)?
+        k.tf[VEC] = 14
+        k.tf[ERR] = 6
+        Tap.set_cr2(DATA + 0x1008)
+        trap(mut k, mut ram)
+        assert Tap.code() == 999 && k.cur == 0
+        let _ = t_sys(mut k, mut ram, 2, [0, 0, 0, 0, 0, 0])?
+        let _ = t_sys(mut k, mut ram, 7, [std.u64.MAX, DATA, 0, 0, 0, 0])?
+        assert k.cur == 1 // the parent waits; the child touches an unmapped page
+        k.tf[VEC] = 14
+        k.tf[ERR] = 4
+        Tap.set_cr2(0x10)
+        trap(mut k, mut ram)
+        assert k.cur == 0 && k.procs[1].state == ZOMBIE && k.procs[1].status == 11
+    }
+}
+
+test "a signal handler gets a sigframe and sigreturn restores the registers" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot()
+        t_up(mut k, mut ram)?
+        wr(mut ram, k.scratch, TEXT + 0x80, 8)
+        ucopy(mut k.f, mut ram, k.procs[0].root, DATA, k.scratch, 8, true)?
+        t_put(mut k, mut ram, DATA + 8, b"\x40\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0")?
+        assert t_sys(mut k, mut ram, 416, [30, DATA, 0, 0, 0, 0])? == 0
+        let sp = k.tf[RSP]
+        k.tf[RBP] = 0xbeef
+        let _ = t_sys(mut k, mut ram, 37, [1, 30, 0, 0, 0, 0])?
+        assert k.tf[RIP] == TRAMP && k.tf[RDI] == 30 && k.tf[RSP] & 15 == 0 && k.procs[0].mask == 1 << 29
+        assert t_u64(mut k, mut ram, k.tf[RSP])? == TEXT + 0x80
+        let uc = k.tf[RDX]
+        k.tf[RBP] = 0
+        let _ = t_sys(mut k, mut ram, 417, [uc, 0, 0, 0, 0, 0])?
+        assert k.tf[RBP] == 0xbeef && k.tf[RSP] == sp && k.procs[0].mask == 0 && k.tf[RIP] == TEXT + 0x100
+    }
+}
+
+test "exec failure leaves the caller running" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot()
+        t_up(mut k, mut ram)?
+        let root = k.procs[0].root
+        t_put(mut k, mut ram, DATA, b"/etc/motd\0\0\0\0\0\0\0")?
+        assert (try t_sys(mut k, mut ram, 59, [DATA, DATA + 0x1000, DATA + 0x1000, 0, 0, 0])) is .Err(Errno { e: 8 })
+        assert k.procs[0].root == root
+    }
+}
+
+/// xorshift64: the fuzz tests need the native engine, which has no std.Tape.
+fn t_pick(mut s: u64, n: u64) -> u64 {
+    s = s ^ s << 13
+    s = s ^ s >> 7
+    s = s ^ s << 17
+    s % n
+}
+
+// Corrupt headers must be refused or loaded, never trap: a kernel trap fails the test.
+test "load_elf survives corrupted headers" (seed: u64) {
+    let s = seed + 1
+    let ram = t_boot()
+    let at = IMG + 0x1000
+    let edge = [0u64, 1, 0xff, 0x7fff_ffff_ffff_ffff, std.u64.MAX, 0x7fff_ffff_e000, 0x1008]
+    let loaded = 0u64
+    for _ in 0..2000u64 {
+        t_elf(mut ram, at)
+        for _ in 0..1 + t_pick(mut s, 4) {
+            let v = if t_pick(mut s, 2) == 0 { edge[t_pick(mut s, 7)] } else { t_pick(mut s, 256) }
+            wr(mut ram, at + 16 + t_pick(mut s, 160), v, 1 + t_pick(mut s, 8))
+        }
+        let f = Frames { next: 0x20000, end: 0x80000, free: 0 }
+        let root = frame(mut f, mut ram)?
+        if (try load_elf(mut f, mut ram, root, at, 0x1008, true)) is .Ok(_) { loaded += 1 }
+    }
+    assert loaded > 0 && loaded < 2000
+}
+
+// Any syscall with hostile arguments must return to user mode. Left out: calls that may
+// rightly stop the only process (exit, fork, kill, sigsuspend, pipe); tests/abi.c sweeps those.
+test "syscalls survive hostile arguments" (seed: u64) {
+    provide { FakeHw } {
+        let s = seed + 1
+        let nrs = [3u64, 4, 5, 6, 7, 12, 13, 17, 33, 54, 58, 59, 73, 74, 90, 92, 120, 121, 165, 202, 232, 326, 340, 416, 417, 477, 478, 489, 499, 551, 552, 554, 563]
+        let edge = [0u64, 1, 2, 3, 8, 0x1000, DATA, DATA + 0x17fc, TEXT, 0x7fff_ffff, 0x8000_0000, TRAMP, UMAX - 1, UMAX, 0x7fff_ffff_ffff_ffff, std.u64.MAX - 4095, std.u64.MAX, AT_FDCWD]
+        for _ in 0..20u64 {
+            let k = new_kernel()
+            let ram = t_boot()
+            t_up(mut k, mut ram)?
+            for _ in 0..200u64 {
+                let a: [u64; 6] = [0; 6]
+                for i in 0..6u64 { a[i] = edge[t_pick(mut s, 18)] }
+                let _ = try { t_sys(mut k, mut ram, nrs[t_pick(mut s, 33)], a)? }
+                assert k.tf[RIP] < UMAX && k.tf[CS] == 0x23
+            }
+        }
+    }
+}
+
+// boot.S gives the Kernel value a fixed window; it must fit.
+test "kernel state fits its boot.S window" { assert std.mem.size_of<Kernel>() <= 0x18000 }

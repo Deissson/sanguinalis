@@ -11,7 +11,6 @@ const RBP: u64 = 4
 const RDI: u64 = 10
 const RSI: u64 = 11
 const RDX: u64 = 12
-const RCX: u64 = 13
 const RAX: u64 = 14
 const VEC: u64 = 15
 const ERR: u64 = 16

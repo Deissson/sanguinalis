@@ -20,7 +20,6 @@ const UMAX: u64 = 0x7fff_ffff_f000
 @derive(Copy) struct Errno { e: u64 }
 const BLOCK: u64 = 0xffff
 
-const EPERM: u64 = 1
 const ENOENT: u64 = 2
 const ESRCH: u64 = 3
 const EINTR: u64 = 4
@@ -76,7 +75,8 @@ fn release(mut f: Frames, mut ram: [u8], pa: u64) {
     f.free = pa
 }
 
-/// Physical address of the PTE for `va`; 0 when a table is missing and `make` is false.
+/// Physical address of the PTE for `va`. When a table is missing and `make` is false: the shift of
+/// the missing entry instead (always < PAGE, where no page table can live).
 fn pte(mut f: Frames, mut ram: [u8], root: u64, va: u64, make: bool) -> u64 fails { Errno } {
     let t = root
     let s: u64 = 39
@@ -84,7 +84,7 @@ fn pte(mut f: Frames, mut ram: [u8], root: u64, va: u64, make: bool) -> u64 fail
         let at = t + ((va >> s) & 511) * 8
         let e = r64(ram, at)
         if e == 0 {
-            if !make { return 0 }
+            if !make { return s }
             e = frame(mut f, mut ram)? | 7
             wr(mut ram, at, e, 8)
         }
@@ -109,7 +109,7 @@ fn own(mut f: Frames, mut ram: [u8], at: u64) -> u64 fails { Errno } {
 fn user_pa(mut f: Frames, mut ram: [u8], root: u64, va: u64, write: bool) -> u64 fails { Errno } {
     let at = if va < UMAX { pte(mut f, mut ram, root, va, false)? } else { 0 }
     let need = if write { U | W } else { U }
-    let e = if at == 0 { 0 } else { r64(ram, at) }
+    let e = if at < PAGE { 0 } else { r64(ram, at) }
     if e & need != need { fail Errno { e: EFAULT } }
     if e & LAZY != 0 { e = own(mut f, mut ram, at)? }
     (e & ADDR) + (va & 4095)
@@ -151,11 +151,13 @@ const PROTECT: u64 = 2
 /// Apply one operation to every page of [va, end).
 fn remap(mut f: Frames, mut ram: [u8], root: u64, va: u64, end: u64, op: u64, bits: u64) fails { Errno } {
     if va & 4095 != 0 || end < va || end > UMAX { fail Errno { e: EINVAL } }
+    // Keep one absurd reservation from turning all of RAM into page tables.
+    if op == RESERVE && end - va > f.end * 8 { fail Errno { e: ENOMEM } }
     let a = va
     while a < end {
         let at = pte(mut f, mut ram, root, a, op == RESERVE)?
+        if at < PAGE { a = ((a >> at) + 1) << at; continue } // skip the whole hole
         a = a + PAGE
-        if at == 0 { continue }
         let e = r64(ram, at)
         if op == PROTECT {
             if e == 0 { continue }

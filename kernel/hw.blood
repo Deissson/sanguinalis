@@ -1,7 +1,20 @@
 /// The only hardware surface: everything else in the kernel is checked Blood over slices.
 namespace kernel
 
-extern service Hw {
+service Hw {
+    fn putc(c: u8)
+    fn getc() -> i32
+    fn exit(code: u8)
+    fn cr3(pa: u64)
+    fn fsbase() -> u64
+    fn set_fsbase(v: u64)
+    fn fpu_save(mut area: [u8])
+    fn fpu_load(area: [u8])
+    fn tsc() -> u64
+    fn cr2() -> u64
+}
+
+extern service Asm {
     fn putc(c: u8) = "hw_putc";
     fn getc() -> i32 = "hw_getc";
     fn exit(code: u8) = "hw_exit";
@@ -12,6 +25,20 @@ extern service Hw {
     fn fpu_load(@ptr area: [u8]) = "hw_fpu_load";
     fn tsc() -> u64 = "hw_tsc";
     fn cr2() -> u64 = "hw_cr2";
+}
+
+/// The real machine: forwards to boot.S and compiles away.
+layer Metal: Hw needs { Asm } {
+    fn putc(c: u8) { Asm.putc(c) }
+    fn getc() -> i32 { Asm.getc() }
+    fn exit(code: u8) { Asm.exit(code) }
+    fn cr3(pa: u64) { Asm.cr3(pa) }
+    fn fsbase() -> u64 { Asm.fsbase() }
+    fn set_fsbase(v: u64) { Asm.set_fsbase(v) }
+    fn fpu_save(mut area: [u8]) { Asm.fpu_save(mut area) }
+    fn fpu_load(area: [u8]) { Asm.fpu_load(area) }
+    fn tsc() -> u64 { Asm.tsc() }
+    fn cr2() -> u64 { Asm.cr2() }
 }
 
 fn puts(s: [u8]) needs { Hw } { for c in s { Hw.putc(c) } }

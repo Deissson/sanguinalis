@@ -2,9 +2,19 @@
 namespace kernel
 
 @c_fn("kboot", signal_safe: true)
-fn kboot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64, kroot: u64) needs { Hw } {
-    try { boot(mut k, mut ram, info, free_from, kroot)? } catch { Errno { e } => { puts(b"boot: error "); num(e, 10); puts(b"\n"); Hw.exit(98) } }
+fn kboot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64, kroot: u64) needs { Asm } {
+    on_boot(mut k, mut ram, info, free_from, kroot)
 }
+
+// signal_safe entries may not open `provide` themselves.
+fn on_boot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64, kroot: u64) needs { Asm } {
+    provide { Metal } {
+        try { boot(mut k, mut ram, info, free_from, kroot)? }
+        catch { Errno { e } => { puts(b"boot: error "); num(e, 10); puts(b"\n"); Hw.exit(98) } }
+    }
+}
+fn on_trap(mut k: Kernel, mut ram: [u8]) needs { Asm } { provide { Metal } { trap(mut k, mut ram) } }
+fn on_panic(vec: u32, pc: u64) needs { Asm } { provide { Metal } { panic(vec, pc) } }
 
 fn boot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64, kroot: u64) needs { Hw } fails { Errno } {
     let b = boot_info(ram, info, free_from)?
@@ -49,7 +59,9 @@ fn boot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64, kroot: u64) nee
 const SIGCODE: [u8; 18] = [0xff, 0x14, 0x24, 0x48, 0x8d, 0x7c, 0x24, 0x10, 0x6a, 0, 0xb8, 0xa1, 1, 0, 0, 0x0f, 0x05, 0xf4]
 
 @c_fn("ktrap", signal_safe: true)
-fn ktrap(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+fn ktrap(mut k: Kernel, mut ram: [u8]) needs { Asm } { on_trap(mut k, mut ram) }
+
+fn trap(mut k: Kernel, mut ram: [u8]) needs { Hw } {
     let vec = k.tf[VEC]
     if vec == 0x80 {
         // carry clear + rax = value, or carry set + rax = errno
@@ -72,7 +84,9 @@ fn ktrap(mut k: Kernel, mut ram: [u8]) needs { Hw } {
 }
 
 @c_fn("kpanic", signal_safe: true)
-fn kpanic(vec: u32, pc: u64) needs { Hw } {
+fn kpanic(vec: u32, pc: u64) needs { Asm } { on_panic(vec, pc) }
+
+fn panic(vec: u32, pc: u64) needs { Hw } {
     puts(b"panic ")
     num(vec.to_u64(), 16)
     Hw.putc(32)
@@ -96,7 +110,7 @@ fn new_kernel() -> Kernel {
 
 /// Host-side anchor only: it makes the entry points reachable for `--emit ir` and is never linked.
 pub fn main() {
-    provide { Hw } {
+    provide { Asm } {
         let k = new_kernel()
         let ram: [u8; 8] = [0; 8]
         kboot(mut k, mut ram, 0, 0, 0)
