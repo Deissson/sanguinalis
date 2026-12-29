@@ -148,6 +148,7 @@ fn open(mut k: Kernel, mut ram: [u8], at: u64, va: u64, fl: u64) -> u64 needs { 
     if kind == REG && fl & 0x400 != 0 { truncate(mut k, mut ram, n, 0)? }
     if kind == CHR {
         let b = k.nodes[n].base
+        if CONFIG_FB_COMPOSITOR && b == DEV_FB { if k.scr.at == 0 { fail Errno { e: 6 } }; k.scr.off = 1 }
         if CONFIG_AUDIO && b == DEV_AUDIO { return audio_open(mut k, mut ram, fl)? }
         if b == DEV_PTMX { return pty_new(mut k, mut ram, fl)? }
         if b == DEV_CTTY { n = k.devs + DEV_TTY + k.procs[me(k)].ctty }
@@ -222,6 +223,12 @@ fn mmap(mut k: Kernel, mut ram: [u8], a: [u64; 6]) -> u64 needs { Hw } fails { E
         let fi = fd_file(k, a[4])?
         let n = k.files[fi].node
         let nd = k.nodes[n]
+        if CONFIG_FB_COMPOSITOR && nd.kind == CHR && nd.base == DEV_FB {
+            if fl & 1 == 0 { fail Errno { e: EINVAL } }
+            remap(mut k.f, mut ram, root, va, va + len, RESERVE, bits)?
+            fb_map(mut k, mut ram, root, va, len, a[5], bits)?
+            return va
+        }
         if nd.kind != REG || a[5] & 4095 != 0 || va & 4095 != 0 { fail Errno { e: EINVAL } }
         if fl & 1 != 0 && bits & W != 0 && k.files[fi].mode & 3 != 2 { fail Errno { e: EACCES } }
         let off = std.num.min(a[5], nd.size)
@@ -295,6 +302,11 @@ fn ctl(mut k: Kernel, mut ram: [u8], fd: u64, op: u64, arg: u64) needs { Hw } fa
         k.files[fi].mode = k.files[fi].mode & 0xffff_fffb | (if uget(mut k, mut ram, arg, 0)? & 0xffff_ffff != 0 { 4 } else { 0 })
     } else if op == 0x20006601 { k.procs[me(k)].cloexec = k.procs[me(k)].cloexec | 1 << fd } // FIOCLEX
     else if CONFIG_NET && nd.kind == SOCK && (op == NETGET || op == NETSET) { net_conf(mut k, mut ram, arg, op == NETSET)? }
+    else if CONFIG_FB_COMPOSITOR && nd.kind == CHR && nd.base == DEV_FB && op == FBGET {
+        wr(mut ram, k.scratch, k.fb.w | k.fb.h << 32, 8)
+        wr(mut ram, k.scratch + 8, k.fb.pitch | 32 << 32, 8)
+        give(mut k, mut ram, arg, 16)?
+    }
     else if CONFIG_AUDIO && nd.kind == SND && (op == AUDIOGET || op == AUDIOSET) { audio_ctl(mut k, mut ram, nd.base, arg, op == AUDIOSET)? }
     else if nd.kind == CHR && nd.base >= DEV_TTY { tty_ctl(mut k, mut ram, nd.base % 8, op, arg, nd.base >= DEV_PTM)? }
     else { fail Errno { e: ENOTTY } }
@@ -302,6 +314,7 @@ fn ctl(mut k: Kernel, mut ram: [u8], fd: u64, op: u64, arg: u64) needs { Hw } fa
 
 const NETGET: u64 = 0x40184e01
 const NETSET: u64 = 0x80184e02
+const FBGET: u64 = 0x40104601
 const AUDIOGET: u64 = 0x40304101
 const AUDIOSET: u64 = 0x80304102
 

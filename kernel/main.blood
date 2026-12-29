@@ -11,11 +11,11 @@ fn kboot(mut k: Kernel, mut ram: [u8], info: u64, koff: u64, kend: u64, kroot: u
 fn on_boot(mut k: Kernel, mut ram: [u8], info: u64, koff: u64, kend: u64, kroot: u64) -> u64 needs { Asm } {
     provide { Metal } {
         try { boot(mut k, mut ram, info, koff + 0x100000, kend, kroot)? }
-        catch { Errno { e } => { puts(b"boot: error "); num(e, 10); puts(b"\n"); stop(k, 98); 0 } }
+        catch { Errno { e } => { puts(b"boot: error "); num(e, 10); puts(b"\n"); if CONFIG_FB_COMPOSITOR { screen_sync(mut k, mut ram) }; stop(k, 98); 0 } }
     }
 }
 fn on_trap(mut k: Kernel, mut ram: [u8]) needs { Asm } { provide { Metal } { trap(mut k, mut ram) } }
-fn on_panic(vec: u32, pc: u64) needs { Asm } { provide { Metal } { panic(vec, pc) } }
+fn on_panic(mut k: Kernel, mut ram: [u8], vec: u32, pc: u64) needs { Asm } { provide { Metal } { panic(mut k, mut ram, vec, pc) } }
 
 /// End of the machine: QEMU's debug-exit port reports `code`; real hardware powers off.
 fn stop(k: Kernel, code: u64) needs { Hw } {
@@ -73,6 +73,7 @@ fn boot(mut k: Kernel, mut ram: [u8], info: u64, kstart: u64, kend: u64, kroot: 
     k.mhz = 1000
     clock_init(mut k, mut ram)?
     pci_scan(mut k, mut ram)?
+    if CONFIG_FB_COMPOSITOR { screen_open(mut k, mut ram)? }
     puts(b"sanguinalis: ")
     num(k.f.total / 256, 10)
     puts(b" MiB free below ")
@@ -110,6 +111,7 @@ fn boot(mut k: Kernel, mut ram: [u8], info: u64, kstart: u64, kend: u64, kroot: 
     }
     for i in 0..n { if ram[k.args + i] == 32 { ram[k.args + i] = 0; argc = argc + 1 } }
     ram[k.args + n] = 0
+    if CONFIG_FB_COMPOSITOR { screen_sync(mut k, mut ram) }
     let e: u64 = 0
     while ram[k.args + e] != 0 { e = e + 1 }
     let node = found(walk(k.nodes, 0, ram[k.args..k.args + e])?)?
@@ -160,18 +162,21 @@ fn trap(mut k: Kernel, mut ram: [u8]) needs { Hw } {
     }
     signals(mut k, mut ram)
     fs_trim(mut k, mut ram)
+    if CONFIG_FB_COMPOSITOR { screen_sync(mut k, mut ram) }
     if k.f.flush != 0 { k.f.flush = 0; Hw.cr3(k.procs[me(k)].root) }
 }
 
 @c_fn("kpanic", signal_safe: true)
-fn kpanic(vec: u32, pc: u64) needs { Asm } { on_panic(vec, pc) }
+fn kpanic(mut k: Kernel, mut ram: [u8], vec: u32, pc: u64) needs { Asm } { on_panic(mut k, mut ram, vec, pc) }
 
-fn panic(vec: u32, pc: u64) needs { Hw } {
+fn panic(mut k: Kernel, mut ram: [u8], vec: u32, pc: u64) needs { Hw } {
+    if k.scr.off != 0 { k.scr.off = 0; screen_show(k, ram) }
     puts(b"panic ")
     num(vec.to_u64(), 16)
     putc(32)
     num(pc, 16)
     puts(b"\n")
+    if CONFIG_FB_COMPOSITOR { screen_sync(mut k, mut ram) }
     Hw.port_out(0xf4, 1, 99)
     Hw.halt()
 }
@@ -192,7 +197,7 @@ fn new_kernel() -> Kernel {
         x2apic: 0, lapic: 0, apicid: 0, irqs: 0, mmio: 0, acpi: no_acpi(), fb: Fb { pa: 0, w: 0, h: 0, pitch: 0 },
         npci: 0, pci: [Pci { bdf: 0, id: 0, class: 0, cfg: 0, msi: 0, msix: 0 }; 40],
         epoch: 0, fs: no_fs(), ndisk: 0, disks: [Disk { kind: 0, unit: 0, sectors: 0 }; 4], nvio: 0, vio: [no_vio(); 8], nvme: no_nvme(), xhc: no_xhc(), input: Input { r: 0, w: 0, ev: [0; 256] },
-        net: no_net(), vnet: [0; 32], rtl: no_rtl(), audio: no_audio(), hda: no_hda(),
+        net: no_net(), vnet: [0; 32], rtl: no_rtl(), audio: no_audio(), hda: no_hda(), scr: no_screen(), idle: 0,
     }
 }
 
@@ -203,6 +208,6 @@ pub fn main() {
         let ram: [u8; 8] = [0; 8]
         let _ = kboot(mut k, mut ram, 0, 0, 0, 0)
         ktrap(mut k, mut ram)
-        kpanic(0, 0)
+        kpanic(mut k, mut ram, 0, 0)
     }
 }

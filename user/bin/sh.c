@@ -258,7 +258,7 @@ int main(int argc, char **argv)
 		if (interactive && !n) {
 			char d[256];
 			ioctl(0, TIOCSPGRP, &(int){ 0x7fffffff }); /* ^C at the prompt only clears the line */
-			printf("%s $ ", getcwd(d, sizeof d) ? d : "?");
+			printf(*getvar("TERM", 4) ? "\033[1;31m%s\033[0m $ " : "%s $ ", getcwd(d, sizeof d) ? d : "?");
 		}
 		ssize_t r = read(fd, line + n, fd ? 1 : sizeof line - 1 - n);
 		if (r < 0)

@@ -4,7 +4,6 @@ namespace kernel
 
 const NREG: u64 = 24
 
-@derive(Copy) @repr(C) struct Fb { pa: u64, w: u64, h: u64, pitch: u64 } // 32 bits per pixel, 0x00rrggbb
 
 struct Boot {
     initrd: u64
@@ -71,7 +70,9 @@ fn limine_info(mut b: Boot, ram: [u8], at: u64) fails { Errno } {
     }
     if rsp[2] != 0 && r64(ram, rsp[2] + 8) != 0 {
         let f = r64(ram, r64(ram, rsp[2] + 16) - hhdm) - hhdm
-        if r16(ram, f + 32) == 32 { b.fb = Fb { pa: r64(ram, f) - hhdm, w: r64(ram, f + 8), h: r64(ram, f + 16), pitch: r64(ram, f + 24) } }
+        if r16(ram, f + 32) == 32 && ram[f + 36] == 16 { // the usual BGRX order
+            b.fb = Fb { pa: r64(ram, f) - hhdm, w: r64(ram, f + 8), h: r64(ram, f + 16), pitch: r64(ram, f + 24) }
+        }
     }
     if rsp[3] != 0 && r64(ram, rsp[3] + 8) != 0 {
         let f = r64(ram, r64(ram, rsp[3] + 16) - hhdm) - hhdm

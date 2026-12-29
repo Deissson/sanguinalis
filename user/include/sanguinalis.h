@@ -50,12 +50,13 @@ enum { WNOHANG = 1 };
 #define WTERMSIG(s) ((s) & 127)
 pid_t getpid(void);
 int setpgid(pid_t, pid_t);
-struct sysinfo { uint64_t ram, used, uptime, procs; }; /* bytes, bytes, ns, count */
+struct sysinfo { uint64_t ram, used, uptime, procs, idle; }; /* bytes, bytes, ns, count, ns */
 int sysinfo(struct sysinfo *);
 int kill(pid_t, int);
 _Noreturn void _exit(int);
 _Noreturn void exit(int);
 uint64_t nanotime(void); /* since boot */
+long unixtime(void); /* seconds since 1970, or since boot when nobody knows the date */
 int nanosleep_ns(uint64_t);
 enum { POLLIN = 1, POLLOUT = 4, POLLHUP = 16 };
 struct pollfd { int fd; short events, revents; };
@@ -81,6 +82,10 @@ int reboot(int);
 /* input: read whole events from /dev/input0 */
 enum { EV_KEY = 1, EV_BUTTON, EV_REL, EV_ABS, EV_WHEEL }; /* key code: USB HID usage; x: 1 down, 0 up; EV_ABS: 0..32767 */
 struct input_event { uint8_t type, code; int16_t x, y; uint16_t ms; };
+
+/* screen: map the pixels of /dev/fb0 with MAP_SHARED; 0x00rrggbb each. The text console returns on close */
+struct fbinfo { uint32_t w, h, pitch, bpp; };
+#define FBGET 0x40104601ul
 
 /* audio: open /dev/audio0 to play (write) or record the mix (read), always 48 kHz stereo int16_t */
 struct audioctl { uint32_t rate, channels, bits, kind, volume, master, mute, to, waiting, delay, late, node; };

@@ -33,10 +33,11 @@ chmod +x "$CC"
 "$CC" -Wall -Wno-unused-parameter -c "$R/user/lib/libc.c" -o "$U/obj/libc.o"
 "$CC" -Wall -c "$R/user/lib/net.c" -o "$U/obj/net.o"
 rm -f "$S/usr/lib/libc.a"; llvm-ar rcs "$S/usr/lib/libc.a" "$U/obj/string.o" "$U/obj/libc.o" "$U/obj/net.o"
-rm -f "$U/sh" "$U/box" "$U/net" "$U/abi" "$U/stress"
-for p in bin/sh bin/box bin/net tests/abi tests/stress; do
-	"$CC" -Wall -Wno-parentheses "$R/user/$p.c" -o "$U/$(basename $p)" &
+rm -f "$U/sh" "$U/box" "$U/net" "$U/desktop" "$U/abi" "$U/stress"
+python3 "$R/scripts/font.py" c <"$R/assets/spleen-8x16.hex" >"$U/obj/font.h"
+for p in bin/sh bin/box bin/net bin/desktop tests/abi tests/stress; do
+	"$CC" -Wall -Wno-parentheses -I"$U/obj" "$R/user/$p.c" -o "$U/$(basename $p)" &
 done
 wait
-for p in sh box net abi stress; do test -s "$U/$p"; done
-llvm-size "$U/sh" "$U/box" "$U/net" "$U/abi" "$U/stress"
+for p in sh box net desktop abi stress; do test -s "$U/$p"; done
+llvm-size "$U/sh" "$U/box" "$U/net" "$U/desktop" "$U/abi" "$U/stress"

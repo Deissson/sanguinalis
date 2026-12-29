@@ -1,0 +1,4 @@
+# What the installed system runs: the network in the background, then the desktop. A shell remains if there is no screen.
+dhcp 2> /dev/null &
+desktop
+sh

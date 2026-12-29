@@ -2,7 +2,7 @@
 
 ## Stage 3 (branch `sanguinalis-stage3`)
 
-Next step: milestone 8, framebuffer, compositor and desktop programs.
+Next step: milestone 9, `/dev/dri` and a Mesa client.
 
 Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
 
@@ -15,6 +15,7 @@ Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
 | 5 USB HID, virtio-input, `/dev/input0` | 76608 | 592 | 403264 | 87168 | 93666 | 592 | 403264 | 103552 | `scripts/test.sh` 31 of 31, `scripts/smoke.sh` 31 of 31. `scripts/input_test.py` sends keys, movement, buttons and wheel through USB and virtio devices, and hot-plugs a keyboard, with QEMU's PS/2 controller switched off |
 | 6 virtio-net, r8169, IPv4/TCP/UDP, sockets | 98421 | 592 | 403264 | 107648 | 116389 | 592 | 403264 | 124032 | `scripts/test.sh` 34 of 34 (TCP under random loss and reordering, malformed packets, 12 seeds each), `scripts/smoke.sh` 33 of 33. `scripts/net_test.py`: DHCP, ping, DNS, 3 MB HTTP download and three parallel uploads, compared byte for byte, on virtio-net and on the r8169 driver with an RTL8139C+ |
 | 7 Intel HDA, `/dev/audio0` graph | 105813 | 592 | 403264 | 115840 | 123634 | 592 | 403264 | 132224 | `scripts/test.sh` 36 of 36, `scripts/smoke.sh` 37 of 37. `scripts/audio_test.py` checks the WAV file QEMU records: 440 Hz, amplitude, no gaps, two tones mixed, two recorders with equal samples, and silence without a card |
+| 8 framebuffer, console, desktop | 111772 | 592 | 407424 | 119936 | 129652 | 592 | 407424 | 140416 | `scripts/test.sh` 38 of 38, `scripts/smoke.sh` 39 of 39. `scripts/gui_test.py` boots through UEFI, clicks and types in the desktop, reads the text back from the screen, and leaves `build/desktop_test.ppm` |
 
 ## Stage 2 record
 

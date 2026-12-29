@@ -40,6 +40,7 @@ pid_t waitpid(pid_t p, int *st, int fl) { return S(wait, p, st, fl, 0, 0, 0); }
 pid_t getpid(void) { return S(getpid, 0, 0, 0, 0, 0, 0); }
 int kill(pid_t p, int s) { return S(kill, p, s, 0, 0, 0, 0); }
 uint64_t nanotime(void) { return S(clock, 0, 0, 0, 0, 0, 0); }
+long unixtime(void) { return S(clock, 1, 0, 0, 0, 0, 0) / 1000000000; }
 int nanosleep_ns(uint64_t ns) { return S(sleep, ns, 0, 0, 0, 0, 0); }
 int setpgid(pid_t p, pid_t g) { return S(setpgid, p, g, 0, 0, 0, 0); }
 int sysinfo(struct sysinfo *i) { return S(info, i, 0, 0, 0, 0, 0); }

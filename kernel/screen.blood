@@ -1,0 +1,146 @@
+/// The linear framebuffer: a plain text console until a program opens /dev/fb0, which then maps the pixels itself.
+/// The mode comes from the firmware (GOP, through Limine); QEMU's Bochs display can also be switched on directly.
+namespace kernel
+
+@derive(Copy) @repr(C) struct Fb { pa: u64, w: u64, h: u64, pitch: u64 } // 32 bits per pixel, blue lowest
+@derive(Copy) @repr(C) struct Screen {
+    at: u64     // MMIO offset, 0 without a screen
+    off: u64    // a program owns the pixels
+    cells: u64  // the text, one byte per cell
+    cols: u64
+    rows: u64
+    x: u64
+    y: u64
+    esc: u64    // inside an escape sequence, which is skipped
+    regs: u64   // Bochs display registers, for setting modes
+    shift: u64  // keys held: 1 shift, 2 control
+}
+fn no_screen() -> Screen { Screen { at: 0, off: 0, cells: 0, cols: 0, rows: 0, x: 0, y: 0, esc: 0, regs: 0, shift: 0 } }
+
+const INK: u64 = 0x00d8_d4cf
+const PAPER: u64 = 0x0014_1216
+const WC: u64 = 8 // page-table bit that selects the write-combining PAT entry set up below
+
+/// Bochs display (QEMU's std VGA and bochs-display): 32-bit mode, `lines` of memory for page flipping.
+fn bochs_mode(mut k: Kernel, w: u64, h: u64, lines: u64) needs { Hw } {
+    let r = k.scr.regs
+    for v in [(4u64, 0u64), (1, w), (2, h), (3, 32), (6, w), (7, lines), (8, 0), (9, 0), (4, 0x41)] { Hw.mmio_w(r + v.0 * 2, 2, v.1) }
+    k.fb.w = w
+    k.fb.h = h
+    k.fb.pitch = w * 4
+}
+
+fn screen_open(mut k: Kernel, mut ram: [u8]) needs { Hw } fails { Errno } {
+    // PAT entry 1 becomes write-combining; the others keep their power-on meaning
+    Hw.wrmsr(0x277, 0x0007_0406_0007_0106)
+    for i in 0..k.npci {
+        let d = k.pci[i]
+        if d.id != 0x1111_1234 || bar(d, 2) == 0 { continue }
+        pci_enable(mut k, mut ram, d)?
+        k.scr.regs = mmio_map(mut k, mut ram, bar(d, 2) + 0x500, 32, 0)?
+        if k.fb.pa == 0 { k.fb.pa = bar(d, 0); bochs_mode(mut k, 1280, 800, 800) }
+    }
+    if k.fb.pa == 0 { return }
+    k.scr.cols = std.num.min(k.fb.w / 8, 480)
+    k.scr.rows = std.num.min(k.fb.h / 16, 136)
+    let n = (k.scr.cols * k.scr.rows + 4095) / PAGE
+    k.scr.cells = bump(mut k.f, n)?
+    std.slice.fill(mut ram[k.scr.cells..k.scr.cells + n * PAGE], 32u8)
+    k.scr.at = mmio_map(mut k, mut ram, k.fb.pa, k.fb.pitch * k.fb.h, WC)?
+    screen_show(k, ram)
+}
+
+/// Paint everything.
+fn screen_show(k: Kernel, ram: [u8]) needs { Hw } {
+    if k.scr.at == 0 { return }
+    for y in 0..k.fb.h { for x in 0..k.fb.w / 2 { Hw.mmio_w(k.scr.at + y * k.fb.pitch + x * 8, 8, PAPER << 32 | PAPER) } }
+    for y in 0..k.scr.rows { for x in 0..k.scr.cols { if ram[k.scr.cells + y * k.scr.cols + x] != 32 { glyph(k, ram, x, y, false) } } }
+}
+
+fn glyph(k: Kernel, ram: [u8], x: u64, y: u64, cursor: bool) needs { Hw } {
+    let c = std.num.clamp(ram[k.scr.cells + y * k.scr.cols + x], 32, 126).to_u64() - 32
+    let at = k.scr.at + y * 16 * k.fb.pitch + x * 32
+    for j in 0..16u64 {
+        let b = FONT[c * 16 + j].to_u64()
+        if cursor && j > 12 { b = 255 }
+        for i in 0..4u64 {
+            let lo = if b >> (7 - i * 2) & 1 != 0 { INK } else { PAPER }
+            let hi = if b >> (6 - i * 2) & 1 != 0 { INK } else { PAPER }
+            Hw.mmio_w(at + j * k.fb.pitch + i * 8, 8, hi << 32 | lo)
+        }
+    }
+}
+
+/// Show what putc printed since the last call.
+fn screen_sync(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    if k.scr.at == 0 { return }
+    let c = Hw.logged()
+    if c > 255 { return }
+    let live = k.scr.off == 0
+    if live && k.scr.x < k.scr.cols { glyph(k, ram, k.scr.x, k.scr.y, false) }
+    while c <= 255 {
+        screen_put(mut k, mut ram, c.to_u8(), live)
+        c = Hw.logged()
+    }
+    if live && k.scr.x < k.scr.cols { glyph(k, ram, k.scr.x, k.scr.y, true) }
+}
+
+fn screen_put(mut k: Kernel, mut ram: [u8], c: u8, live: bool) needs { Hw } {
+    let s = k.scr
+    if s.esc != 0 { // ESC [ parameters letter
+        k.scr.esc = if s.esc == 1 && c == 91 { 2 } else if s.esc == 2 && c < 64 { 2 } else { 0 }
+        return
+    }
+    if c >= 32 {
+        if s.x >= s.cols { s.x = 0; s.y = s.y + 1 }
+    } else {
+        if c == 27 { k.scr.esc = 1 }
+        if c == 8 && s.x != 0 { s.x = s.x - 1 }
+        if c == 9 { s.x = std.num.min((s.x + 8) & 0xfff8, s.cols - 1) }
+        if c == 13 { s.x = 0 }
+        if c == 10 { s.x = 0; s.y = s.y + 1 }
+    }
+    if s.y >= s.rows { // scroll a quarter of the screen at once: device memory is slow
+        let up = std.num.max(s.rows / 4, 1)
+        std.slice.copy_within(mut ram, s.cells, s.cells + up * s.cols, (s.rows - up) * s.cols)
+        std.slice.fill(mut ram[s.cells + (s.rows - up) * s.cols..s.cells + s.rows * s.cols], 32u8)
+        s.y = s.rows - up
+        if live { screen_show(k, ram) }
+    }
+    k.scr.x = s.x
+    k.scr.y = s.y
+    if c >= 32 {
+        ram[s.cells + s.y * s.cols + s.x] = c
+        if live { glyph(k, ram, s.x, s.y, false) }
+        k.scr.x = s.x + 1
+    }
+}
+
+// US layout by HID usage 4..56, unshifted then shifted
+const PLAIN: [u8; 53] = b"abcdefghijklmnopqrstuvwxyz1234567890\x0d\x1b\x7f\x09 -=[]\\\\;'`,./"
+const SHIFT: [u8; 53] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\x0d\x1b\x7f\x09 _+{}||:\"~<>?"
+
+/// A key event while nobody has /dev/input0 open: type on the console.
+fn screen_key(mut k: Kernel, mut ram: [u8], u: u64, down: bool) needs { Hw } {
+    let bit = match u { 0xe1 | 0xe5 => 1u64, 0xe0 | 0xe4 => 2, _ => 0 }
+    if bit != 0 { k.scr.shift = if down { k.scr.shift | bit } else { k.scr.shift & (3 ^ bit) }; return }
+    if !down || u < 4 || u > 56 { return }
+    let c = if k.scr.shift & 1 != 0 { SHIFT[u - 4] } else { PLAIN[u - 4] }
+    tty_input(mut k, mut ram, 0, if k.scr.shift & 2 != 0 { c & 31 } else { c })
+}
+
+/// Turn queued key events into console input as long as no program reads them itself.
+fn screen_keys(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    if k.input.r == k.input.w || node_open(k, k.devs + DEV_INPUT) { return }
+    while k.input.r != k.input.w {
+        let e = k.input.ev[k.input.r % 256]
+        k.input.r = k.input.r + 1
+        if e & 255 == EV_KEY { screen_key(mut k, mut ram, e >> 8 & 255, e >> 16 & 1 != 0) }
+    }
+}
+
+/// Map [off, off + len) of the pixels for a program.
+fn fb_map(mut k: Kernel, mut ram: [u8], root: u64, va: u64, len: u64, off: u64, bits: u64) fails { Errno } {
+    if off + len > (k.fb.pitch * k.fb.h + 4095) & ADDR || (va | off | k.fb.pa) & 4095 != 0 { fail Errno { e: EINVAL } }
+    map_phys(mut k.f, mut ram, root, va, len, k.fb.pa + off, bits | WC)?
+}

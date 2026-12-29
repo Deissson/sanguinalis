@@ -115,7 +115,13 @@ fn resched(mut k: Kernel, mut ram: [u8]) needs { Hw } {
     save(mut k)
     let live: u64 = 0
     for i in 0..NPROC { if k.procs[i].state == RUN { live = live + 1 } }
-    if k.stalled >= live { k.stalled = 0; let v = Hw.idle(); irq(mut k, mut ram, v) }
+    if k.stalled >= live {
+        k.stalled = 0
+        let t = now(k)
+        let v = Hw.idle()
+        k.idle = k.idle + now(k) - t
+        irq(mut k, mut ram, v)
+    }
     let n = (k.cur + 1) % NPROC
     while k.procs[n].state != RUN { n = (n + 1) % NPROC }
     k.cur = n
@@ -139,6 +145,7 @@ fn poll_devices(mut k: Kernel, mut ram: [u8]) needs { Hw } {
         xhci_events(mut k, mut ram)
         if k.xhc.changed != 0 { usb_ports(mut k, mut ram) }
     }
+    if CONFIG_FB_COMPOSITOR { screen_keys(mut k, mut ram) }
 }
 
 /// Signal every process of group `pgid`; false when there is none. Signal 0 only looks.

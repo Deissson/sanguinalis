@@ -169,7 +169,7 @@ fn own(mut f: Frames, mut ram: [u8], at: u64) -> u64 fails { Errno } {
 fn user_pa(mut f: Frames, mut ram: [u8], root: u64, va: u64, write: bool) -> u64 fails { Errno } {
     let at = if va < UMAX { pte(mut f, mut ram, root, va, false)? } else { 0 }
     let e = if at < PAGE { 0 } else { r64(ram, at) }
-    if e & U == 0 || write && e & (W | COW) == 0 { fail Errno { e: EFAULT } }
+    if e & (U | WC) != U || write && e & (W | COW) == 0 { fail Errno { e: EFAULT } }
     if e & LAZY != 0 || write && e & COW != 0 { e = own(mut f, mut ram, at)? }
     (e & ADDR) + (va & 4095)
 }

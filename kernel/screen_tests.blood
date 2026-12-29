@@ -1,0 +1,39 @@
+namespace kernel
+
+fn t_row(k: Kernel, ram: [u8], y: u64, want: [u8]) -> bool { std.slice.eq(ram[k.scr.cells + y * k.scr.cols..k.scr.cells + (y + 1) * k.scr.cols], want) }
+
+test "screen: text wraps, scrolls and skips escape sequences" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(NATIVE)
+        t_up(mut k, mut ram)?
+        k.scr.at = 4096
+        k.scr.cols = 8
+        k.scr.rows = 4
+        k.scr.cells = frame(mut k.f, mut ram)?
+        std.slice.fill(mut ram[k.scr.cells..k.scr.cells + PAGE], 32u8)
+        while Hw.logged() < 256 { }
+        puts(b"ab\x1b[1;31mcd\x08D\r\n0123456789")
+        screen_sync(mut k, mut ram)
+        assert t_row(k, ram, 0, b"abcD    ")
+        assert t_row(k, ram, 1, b"01234567")
+        assert t_row(k, ram, 2, b"89      ")
+        k.scr.off = 1 // a program shows graphics: the text still moves on
+        puts(b"\r\nx\r\ny")
+        screen_sync(mut k, mut ram)
+        assert t_row(k, ram, 0, b"01234567") && t_row(k, ram, 3, b"y       ") && k.scr.y == 3 && k.scr.x == 1
+    }
+}
+
+test "screen: a keyboard types on the console while input0 is closed" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(NATIVE)
+        t_up(mut k, mut ram)?
+        for u in [4u64, 0xe1, 5, 0x1e, 0x28] { emit(mut k, EV_KEY, u, 1, 0); if u != 0xe1 { emit(mut k, EV_KEY, u, 0, 0) } }
+        screen_keys(mut k, mut ram)
+        assert k.ttys[0].iw == 4
+        let b = k.ttys[0].buf
+        assert ram[b] == 97 && ram[b + 1] == 66 && ram[b + 2] == 33 && ram[b + 3] == 10
+    }
+}

@@ -285,16 +285,19 @@ trap_common:
 	pop %rax
 	add $16, %rsp
 	iretq
-2:	mov 15 * 8(%rsp), %edi
-	mov 17 * 8(%rsp), %rsi
-	call kpanic
+2:	mov 15 * 8(%rsp), %ecx
+	mov 17 * 8(%rsp), %r8
+	jmp panic
 
 /* All __blood_trap_* symbols resolve here (build.sh --defsym): report the trapping PC. */
 	.globl blood_trap
 blood_trap:
-	mov $0xb1, %edi
-	pop %rsi
-	push %rsi
+	mov $0xb1, %ecx
+	mov (%rsp), %r8
+panic:	lea kstate(%rip), %rdi
+	movabs $DMAP, %rsi
+	mov ramlen(%rip), %rdx
+	and $-16, %rsp
 	call kpanic
 
 	.section .text.hw, "ax"
@@ -406,6 +409,32 @@ fn hw_idle                              /* sleep until an interrupt; returns its
 	sti
 	hlt
 	ret
+fn hw_log
+	mov logw(%rip), %eax
+	mov %eax, %ecx
+	and $4095, %ecx
+	lea klog(%rip), %rdx
+	mov %dil, (%rdx, %rcx)
+	inc %eax
+	mov %eax, logw(%rip)
+	ret
+fn hw_logged
+	mov logr(%rip), %ecx
+	mov logw(%rip), %edx
+	mov %edx, %eax
+	sub %ecx, %eax
+	jz 1f
+	cmp $4096, %eax
+	jbe 2f
+	lea -4096(%rdx), %ecx           /* the oldest bytes are gone */
+2:	lea 1(%rcx), %eax
+	mov %eax, logr(%rip)
+	and $4095, %ecx
+	lea klog(%rip), %rdx
+	movzbl (%rdx, %rcx), %eax
+	ret
+1:	mov $256, %eax
+	ret
 fn hw_tsc
 	rdtsc
 	shl $32, %rdx
@@ -492,6 +521,10 @@ idt:	.skip NVEC * 16
 	.balign 64
 kstack_top:
 ramlen:	.quad 0
+	.balign 64
+klog:	.skip 4096
+logw:	.skip 4
+logr:	.skip 4
 	.balign 64
 	.globl kstate
 kstate:	.skip 0x50000                   /* >= size_of<Kernel>, checked by a host test */

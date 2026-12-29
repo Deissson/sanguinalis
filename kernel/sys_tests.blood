@@ -1,7 +1,7 @@
 namespace kernel
 
 /// Test double for the machine: records console output, serves canned input, remembers MSR/CR3 state.
-struct Machine { out: Vec<u8>, input: Vec<u8>, fs: u64, cr3: u64, cr2: u64, code: u64 }
+struct Machine { log: Vec<u8>, out: Vec<u8>, input: Vec<u8>, fs: u64, cr3: u64, cr2: u64, code: u64 }
 service Tap {
     fn out() -> Vec<u8>
     fn feed(s: [u8])
@@ -9,7 +9,7 @@ service Tap {
     fn set_cr2(v: u64)
 }
 layer FakeHw(): Hw, Tap {
-    let m: std.sync.Shared<std.sync.Mutex<Machine>> = std.sync.Shared.new_mutex<Machine>(Machine { out: [], input: [], fs: 0, cr3: 0, cr2: 0, code: 999 });
+    let m: std.sync.Shared<std.sync.Mutex<Machine>> = std.sync.Shared.new_mutex<Machine>(Machine { out: [], log: [], input: [], fs: 0, cr3: 0, cr2: 0, code: 999 });
     fn port_out(port: u64, n: u64, v: u64) {
         let _ = n
         std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| {
@@ -29,6 +29,8 @@ layer FakeHw(): Hw, Tap {
     fn cpuid(leaf: u64, word: u64) -> u64 { leaf & word & 0 }
     fn rdmsr(n: u64) -> u64 { let _ = n; std.sync.Shared.with_mutex<Machine, u64>(m, |mut s: Machine| { s.fs }) }
     fn wrmsr(n: u64, v: u64) { if n == FSBASE { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.fs = v }) } }
+    fn log(c: u64) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.log.push(c.to_u8()) }) }
+    fn logged() -> u64 { std.sync.Shared.with_mutex<Machine, u64>(m, |mut s: Machine| { if s.log.len() == 0 { 256 } else { (s.log.remove(0) ?? 0u8).to_u64() } }) }
     fn sync(mut ram: [u8]) { let _ = ram.len() }
     fn halt() { }
     fn cr3(pa: u64) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.cr3 = pa }) }

@@ -34,8 +34,10 @@ for t; do
 		cmp -s "$O/$t.prog" "$R/build/user/stress" || die "host reads other bytes"
 		[ "$(debugfs -R 'cat /dir/note' "$O/$t.data" 2>/dev/null)" = "remember this" ] || die "host reads another note"
 		if [ $t = usb ]; then # same disk, other command line
-			sed 's/rc.disk1/rc.disk2/' "$K/limine.conf" >"$O/limine.conf"
-			LD_LIBRARY_PATH=$T/tools3/usr/lib/x86_64-linux-gnu MTOOLS_SKIP_CHECK=1 "$T/tools3/usr/bin/mcopy" -o -i "$O/$t.img@@1M" "$O/limine.conf" ::/boot/limine.conf
+			export LD_LIBRARY_PATH="$T/tools3/usr/lib/x86_64-linux-gnu" MTOOLS_SKIP_CHECK=1
+			mc() { "$T/tools3/usr/bin/mcopy" -o -i "$O/$t.img@@1M" "$@"; }
+			mc ::/boot/limine.conf - | sed 's/rc.disk1/rc.disk2/' >"$O/limine.conf" && mc "$O/limine.conf" ::/boot/limine.conf
+			unset LD_LIBRARY_PATH
 		fi
 		boot 2 /etc/rc.disk2
 		has '^remember this$'; has '^same bytes$'; has '^cmp works$'; has '^ran from disk$'; has '^not empty$'; has '^removed$'; has '^rebooting$'

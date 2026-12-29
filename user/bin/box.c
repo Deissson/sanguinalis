@@ -40,9 +40,16 @@ static int cat(int c, char **v)
 	}
 	return r;
 }
+static int tinted(void) /* a terminal emulator that announced itself */
+{
+	for (char **e = environ; e && *e; e++)
+		if (!strncmp(*e, "TERM=", 5))
+			return 1;
+	return 0;
+}
 static int ls(int c, char **v)
 {
-	int l = c > 1 && !strcmp(v[1], "-l"), r = 0;
+	int l = c > 1 && !strcmp(v[1], "-l"), r = 0, tint = tinted();
 	static struct dirent d[64];
 	for (int i = 1 + l; i < c || i == 1 + l; i++) {
 		const char *p = i < c ? v[i] : ".";
@@ -59,13 +66,14 @@ static int ls(int c, char **v)
 		else
 			while ((n = readdir(fd, d, sizeof d)) > 0)
 				for (struct dirent *e = d; (char *)e < (char *)d + n; e++) {
+					const char *on = tint && e->kind == S_IFDIR ? "\033[94m" : tint && e->kind == S_IFCHR ? "\033[33m" : "", *off = *on ? "\033[0m" : "";
 					snprintf(f, sizeof f, "%s/%s", p, e->name);
 					if (!l)
-						printf("%s\n", e->name);
+						printf("%s%s%s\n", on, e->name, off);
 					else if (stat(f, &st) < 0)
 						r = fail(f);
 					else
-						printf("%c %10lu %s\n", ".pc.d...-...s"[st.mode >> 12 & 15], st.size, e->name);
+						printf("%c %10lu %s%s%s\n", ".pc.d...-...s"[st.mode >> 12 & 15], st.size, on, e->name, off);
 				}
 		close(fd);
 	}

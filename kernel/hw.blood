@@ -18,6 +18,9 @@ service Hw {
     fn sync(mut ram: [u8])
     fn tsc() -> u64
     fn cr2() -> u64
+    // a small ring of console output, for the screen: add a byte; take one, or a value above 255 when empty
+    fn log(c: u64)
+    fn logged() -> u64
     // sleep until an interrupt and return its vector
     fn idle() -> u64
     fn halt()
@@ -37,6 +40,8 @@ extern service Asm {
     fn sync(@ptr mut ram: [u8]) = "hw_sync";
     fn tsc() -> u64 = "hw_tsc";
     fn cr2() -> u64 = "hw_cr2";
+    fn log(c: u64) = "hw_log";
+    fn logged() -> u64 = "hw_logged";
     fn idle() -> u64 = "hw_idle";
     fn halt() = "hw_halt";
 }
@@ -56,12 +61,15 @@ layer Metal: Hw needs { Asm } {
     fn sync(mut ram: [u8]) { Asm.sync(mut ram) }
     fn tsc() -> u64 { Asm.tsc() }
     fn cr2() -> u64 { Asm.cr2() }
+    fn log(c: u64) { Asm.log(c) }
+    fn logged() -> u64 { Asm.logged() }
     fn idle() -> u64 { Asm.idle() }
     fn halt() { Asm.halt() }
 }
 
 // The debug console: a 16550 at 0x3f8, silently absent when its status register reads all ones.
 fn putc(c: u8) needs { Hw } {
+    if CONFIG_FB_COMPOSITOR { Hw.log(c.to_u64()) }
     while Hw.port_in(0x3fd, 1) & 0x20 == 0 { }
     Hw.port_out(0x3f8, 1, c.to_u64())
 }

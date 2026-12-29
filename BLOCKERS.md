@@ -40,6 +40,12 @@ The IR rewriting depends on the exact 0.0.25 output. `scripts/setup.sh` pins tha
 - IPv4 only: no IPv6, fragments, routing table or packet filter. One interface.
 - DHCP leases are not renewed.
 
+## Desktop gaps
+
+- One screen, in the mode the firmware chose; only 32-bit BGRX modes. The font does not scale, so text is small on 4K displays.
+- US keyboard layout only. One xHCI controller is driven; devices on a second one are not seen.
+- No clipboard, no window protocol for other programs, at most four terminals (the kernel has four pseudo-terminals).
+
 ## Audio gaps
 
 - Tested on QEMU's HDA codecs only. For Realtek codecs the driver walks the codec's own graph, opens every wired analog output at 0 dB and switches on external amplifiers; codec-specific fix-ups that some boards need are not included.
