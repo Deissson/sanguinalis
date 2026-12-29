@@ -8,6 +8,9 @@ const NNODE: u64 = 96
 
 // Trap-frame word indexes (boot.S push order).
 const RBP: u64 = 4
+const R10: u64 = 7
+const R9: u64 = 8
+const R8: u64 = 9
 const RDI: u64 = 10
 const RSI: u64 = 11
 const RDX: u64 = 12
@@ -23,6 +26,10 @@ const SS: u64 = 21
 const RUN: u64 = 1
 const ZOMBIE: u64 = 2
 
+// EI_OSABI values: 'S' brands native programs, 9 is ELFOSABI_FREEBSD.
+const NATIVE: u64 = 0x53
+const FREEBSD: u64 = 9
+
 @derive(Copy) @repr(C) struct Sig { h: u64, flags: u64, mask: u64 }
 
 /// Process + its single thread control block (`tf`, `fpu`, `fs`).
@@ -34,6 +41,7 @@ const ZOMBIE: u64 = 2
     pid: u64
     ppid: u64
     status: u64
+    abi: u64 // NATIVE or FREEBSD, from the ELF brand
     root: u64
     brk0: u64
     brk: u64
@@ -54,7 +62,7 @@ const ZOMBIE: u64 = 2
 /// ramfs/devfs/pipe inode. `kind` is a dirent d_type (0 = free).
 /// Regular file: contents at physical `base`; `cap == 0` means it still aliases the boot image.
 /// Device: `base` selects null/zero/random/console. Pipe: ring page `base`, `size` written, `cap` read.
-@derive(Copy) @repr(C) struct Node { kind: u64, parent: u64, base: u64, size: u64, cap: u64, len: u64, name: [u8; 32] }
+@derive(Copy) @repr(C) struct Node { kind: u64, parent: u64, base: u64, size: u64, cap: u64, len: u64, name: [u8; 64] }
 
 @repr(C) struct Kernel {
     tf: [u64; 22]

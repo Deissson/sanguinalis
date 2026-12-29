@@ -1,0 +1,247 @@
+/// Optional FreeBSD 15 amd64 personality: syscall numbers (sys/kern/syscalls.master), structure layouts
+/// and signal frames. Compiled out unless SANGUINALIS_COMPAT_FREEBSD=1; every name here starts `fbsd_`.
+namespace kernel
+
+const FBSD_OSREL: u64 = 1500068
+
+/// readv/writev.
+fn fbsd_rwv(mut k: Kernel, mut ram: [u8], fi: u64, iov: u64, cnt: u64, out: bool) -> u64 needs { Hw } fails { Errno } {
+    let done: u64 = 0
+    if cnt > 1024 { fail Errno { e: EINVAL } }
+    for i in 0..cnt {
+        let va = uget(mut k, mut ram, iov, i * 16)?
+        let n = uget(mut k, mut ram, iov, i * 16 + 8)?
+        if n == 0 { continue }
+        let m = try { rw(mut k, mut ram, fi, va, n, out)? } catch { Errno { e } => { if done == 0 { fail Errno { e } }; 0 } }
+        done = done + m
+        if m < n { break }
+    }
+    done
+}
+
+/// __sysctl by numeric MIB; values uname(3), sysconf(3) and libc start-up ask for.
+fn fbsd_sysctl(mut k: Kernel, mut ram: [u8], a: [u64; 6]) fails { Errno } {
+    let mib = uget(mut k, mut ram, a[0], 0)?
+    let s = k.scratch
+    let str: [u8] = match (mib & 0xff) << 8 | mib >> 32 & 0xffff_ffff {
+        0x101 => b"FreeBSD\0",
+        0x102 => b"15.0-RELEASE\0",
+        0x104 => b"sanguinalis (FreeBSD 15.0 ABI)\0",
+        0x10a => b"blood\0",
+        0x601 | 0x60b => b"amd64\0",
+        0x118 => b"\xa4\xe3\x16\0", // osreldate 1500068
+        0x603 => b"\x01\0\0\0",
+        0x607 => b"\0\x10\0\0",
+        _ => b"",
+    }
+    let n = str.len()
+    for i in 0..n { ram[s + i] = str[i] }
+    if n == 0 { fail Errno { e: ENOENT } }
+    if a[2] != 0 {
+        if a[3] == 0 || uget(mut k, mut ram, a[3], 0)? < n { fail Errno { e: ENOMEM } }
+        give(mut k, mut ram, a[2], n)?
+    }
+    if a[3] != 0 { given(mut k, mut ram, a[3], n, 8)? }
+}
+
+fn fbsd_fcntl(mut k: Kernel, fd: u64, cmd: u64, arg: u64) -> u64 fails { Errno } {
+    let fi = fd_file(k, fd)?
+    let c = k.cur
+    let bit: u64 = 1 << fd
+    match cmd {
+        0 | 17 => return fd_new(mut k, fi, arg, cmd == 17)?, // F_DUPFD[_CLOEXEC]
+        1 => return k.procs[c].cloexec >> fd & 1,
+        2 => k.procs[c].cloexec = (k.procs[c].cloexec | bit) ^ (if arg & 1 != 0 { 0 } else { bit }),
+        3 => return k.files[fi].mode & 0xffff,
+        4 => k.files[fi].mode = k.files[fi].mode & 3 | arg & 0xfffc,
+        _ => fail Errno { e: EINVAL },
+    }
+    0
+}
+
+/// Fill a FreeBSD 15 `struct stat` at physical `at`.
+fn fbsd_stat(mut ram: [u8], nd: Node, ino: u64, at: u64) {
+    std.slice.fill(mut ram[at..at + FBSD_STAT], 0u8)
+    wr(mut ram, at + 8, ino + 2, 8)
+    wr(mut ram, at + 16, 1, 8)
+    wr(mut ram, at + 24, nd.kind << 12 | (if nd.kind == CHR { 0o666u64 } else { 0o755 }), 2)
+    wr(mut ram, at + 112, if nd.kind == REG { nd.size } else { 0 }, 8)
+    wr(mut ram, at + 120, (nd.size + 511) / 512, 8)
+    wr(mut ram, at + 128, PAGE, 4)
+}
+const FBSD_STAT: u64 = 224
+
+/// One `struct dirent` at physical `at`; returns its length.
+fn fbsd_dirent(mut ram: [u8], nd: Node, i: u64, at: u64) -> u64 {
+    let len = (24 + nd.len + 8) & 0xff8
+    std.slice.fill(mut ram[at..at + len], 0u8)
+    wr(mut ram, at, i + 2, 8)
+    wr(mut ram, at + 8, i + 1, 8)
+    wr(mut ram, at + 16, len | nd.kind << 16 | nd.len << 32, 8)
+    for j in 0..nd.len { ram[at + 24 + j] = nd.name[j] }
+    len
+}
+
+/// Trap-frame word for each mcontext register from mc_rdi (+40) to mc_r15 (+152).
+const MC: [u8; 15] = [10, 11, 12, 13, 9, 8, 14, 5, 4, 7, 6, 3, 2, 1, 0]
+const SIGFRAME: u64 = 976
+
+/// Push a `struct sigframe` and enter the handler through the trampoline page.
+fn fbsd_sendsig(mut k: Kernel, mut ram: [u8], i: u64, s: Sig) needs { Hw } fails { Errno } {
+    let c = k.cur
+    let t = k.scratch
+    std.slice.fill(mut ram[t..t + SIGFRAME], 0u8)
+    wr(mut ram, t, s.h, 8)
+    wr(mut ram, t + 16, if k.procs[c].susp != 0 { k.procs[c].omask } else { k.procs[c].mask }, 8)
+    for j in 0..15u64 { wr(mut ram, t + 40 + j * 8, k.tf[MC[j].to_u64()], 8) }
+    for j in 0..5u64 { wr(mut ram, t + 192 + j * 8, k.tf[RIP + j], 8) }
+    wr(mut ram, t + 232, 800, 8) // mc_len, XMM format, FPU-owned
+    wr(mut ram, t + 240, 0x10002, 8)
+    wr(mut ram, t + 248, 0x20001, 8)
+    Hw.fpu_save(mut ram[t + 256..t + 768])
+    wr(mut ram, t + 768, Hw.fsbase(), 8)
+    wr(mut ram, t + 896, i + 1, 8)
+    if k.tf[RSP] < 0x1000 || k.tf[RSP] >= UMAX { fail Errno { e: EFAULT } }
+    let sp = (k.tf[RSP] - 128 - SIGFRAME) & 0xffff_ffff_ffff_fff0
+    ucopy(mut k.f, mut ram, k.procs[c].root, sp, t, SIGFRAME, true)?
+    k.tf[RDI] = i + 1
+    k.tf[RSI] = if s.flags & 64 != 0 { sp + 896 } else { 0 }
+    k.tf[RDX] = sp + 16
+    k.tf[RSP] = sp
+    k.tf[RIP] = TRAMP
+    k.procs[c].mask = k.procs[c].mask | s.mask | (if s.flags & 16 != 0 { 0 } else { 1 << i })
+    k.procs[c].susp = 0
+    if s.flags & 4 != 0 { k.procs[c].sig[i].h = 0 }
+}
+
+/// sigreturn(2): restore the context a handler was given, forcing user segments and safe flags.
+fn fbsd_sigreturn(mut k: Kernel, mut ram: [u8], uc: u64) needs { Hw } fails { Errno } {
+    let c = k.cur
+    let t = k.scratch + 16
+    ucopy(mut k.f, mut ram, k.procs[c].root, uc, t, 880, false)?
+    if r64(ram, t + 176) >= UMAX { fail Errno { e: EINVAL } }
+    k.procs[c].mask = r64(ram, t) & UNBLOCKABLE
+    for j in 0..15u64 { k.tf[MC[j].to_u64()] = r64(ram, t + 24 + j * 8) }
+    k.tf[RIP] = r64(ram, t + 176)
+    k.tf[RFLAGS] = r64(ram, t + 192) & 0xcd5 | 2
+    k.tf[RSP] = r64(ram, t + 200)
+    wr(mut ram, t + 240 + 24, r32(ram, t + 240 + 24) & 0xffbf, 4)
+    Hw.fpu_load(ram[t + 240..t + 752])
+}
+
+/// Every signal but KILL and STOP.
+const UNBLOCKABLE: u64 = 0xffff_ffff_fffe_feff
+
+/// Dispatch. The number is in rax; an error returns with carry set and the errno in rax.
+@inline(never) fn fbsd_syscall(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errno } {
+    let nr = k.tf[RAX]
+    let a: [u64; 6] = [k.tf[RDI], k.tf[RSI], k.tf[RDX], k.tf[7], k.tf[9], k.tf[8]]
+    if nr == 0 || nr == 198 { // syscall(2), __syscall(2): number first, sixth argument on the stack
+        nr = a[0]
+        a = [a[1], a[2], a[3], a[4], a[5], uget(mut k, mut ram, k.tf[RSP], 8) ?? 0]
+    }
+    let c = k.cur
+    let root = k.procs[c].root
+    match nr {
+        1 => { exit(mut k, mut ram, (a[0] & 255) << 8); fail Errno { e: JUSTRETURN } }
+        2 | 66 => return fork(mut k, mut ram)?,
+        3 | 4 => return rw(mut k, mut ram, fd_file(k, a[0])?, a[1], a[2], nr == 4)?,
+        5 => return open(mut k, mut ram, AT_FDCWD, a[0], a[1])?,
+        499 => return open(mut k, mut ram, a[0], a[1], a[2])?,
+        6 => fd_close(mut k, mut ram, a[0])?,
+        7 => return wait4(mut k, mut ram, a[0], a[1], a[2])?,
+        12 => { let n = found(path(mut k, mut ram, AT_FDCWD, a[0])?)?; chdir(mut k, n)? }
+        13 => { let n = k.files[fd_file(k, a[0])?].node; chdir(mut k, n)? }
+        17 => { // break: returns the new break; an address below the data segment is a query
+            let end = a[0]
+            if end < k.procs[c].brk0 { return k.procs[c].brk }
+            if end >= k.procs[c].mtop { fail Errno { e: ENOMEM } }
+            let new = (end + 4095) & ADDR
+            let old = k.procs[c].brk
+            if new > old { remap(mut k.f, mut ram, root, old, new, RESERVE, prot_bits(3)?)? }
+            else { remap(mut k.f, mut ram, root, new, old, UNMAP, 0)? }
+            k.procs[c].brk = new
+            Hw.cr3(root)
+            return end
+        }
+        20 => return k.procs[c].pid,
+        39 => return k.procs[c].ppid,
+        24 | 25 | 43 | 47 | 75 | 253 => {} // uid/gid 0, madvise, issetugid
+        33 | 489 => { let _ = found(path(mut k, mut ram, if nr == 33 { AT_FDCWD } else { a[0] }, a[if nr == 33 { 0u64 } else { 1 }])?)? }
+        37 => kill(mut k, a[0], a[1])?,
+        54 => { let _ = fd_file(k, a[0])?; fail Errno { e: ENOTTY } }
+        58 => { let _ = found(path(mut k, mut ram, AT_FDCWD, a[0])?)?; fail Errno { e: EINVAL } } // no symlinks
+        59 => { execve(mut k, mut ram, a)?; fail Errno { e: JUSTRETURN } }
+        73 => mchange(mut k, mut ram, a[0], a[1], UNMAP, 0)?,
+        74 => mchange(mut k, mut ram, a[0], a[1], PROTECT, a[2])?,
+        90 => return dup2(mut k, mut ram, a[0], a[1])?,
+        92 => return fbsd_fcntl(mut k, a[0], a[1], a[2])?,
+        120 | 121 => return fbsd_rwv(mut k, mut ram, fd_file(k, a[0])?, a[1], a[2], nr == 121)?,
+        165 => { // sysarch(AMD64_SET_FSBASE | AMD64_SET_TLSBASE, &base)
+            let v = uget(mut k, mut ram, a[1], 0)?
+            if a[0] != 129 && a[0] != 136 || v >= UMAX { fail Errno { e: EINVAL } }
+            Hw.set_fsbase(v)
+        }
+        202 => fbsd_sysctl(mut k, mut ram, a)?,
+        232 => { // clock_gettime: uptime from the TSC, taken as 1 GHz
+            let t = Hw.tsc()
+            wr(mut ram, k.scratch, t / 1_000_000_000, 8)
+            wr(mut ram, k.scratch + 8, t % 1_000_000_000, 8)
+            give(mut k, mut ram, a[1], 16)?
+        }
+        326 => getcwd(mut k, mut ram, a[0], a[1])?,
+        340 => {
+            let old = k.procs[c].mask
+            if a[1] != 0 {
+                let m = uget(mut k, mut ram, a[1], 0)?
+                k.procs[c].mask = (match a[0] { 1 => old | m, 2 => old & (m ^ std.u64.MAX), _ => m }) & UNBLOCKABLE
+            }
+            if a[2] != 0 { std.slice.fill(mut ram[k.scratch..k.scratch + 16], 0u8); wr(mut ram, k.scratch, old, 8); give(mut k, mut ram, a[2], 16)? }
+        }
+        341 => { // sigsuspend
+            let m = uget(mut k, mut ram, a[0], 0)? & UNBLOCKABLE
+            if k.procs[c].pend & (m ^ std.u64.MAX) == 0 { fail Errno { e: BLOCK } }
+            k.procs[c].omask = k.procs[c].mask
+            k.procs[c].susp = 1
+            k.procs[c].mask = m
+            fail Errno { e: EINTR }
+        }
+        416 => {
+            let i = a[0].wrapping_sub(1)
+            if i >= 32 || i == 8 || i == 16 { fail Errno { e: EINVAL } }
+            let old = k.procs[c].sig[i]
+            if a[1] != 0 {
+                let w = uget(mut k, mut ram, a[1], 8)?
+                k.procs[c].sig[i] = Sig { h: uget(mut k, mut ram, a[1], 0)?, flags: w & 0xffff_ffff, mask: w >> 32 & UNBLOCKABLE }
+            }
+            if a[2] != 0 {
+                std.slice.fill(mut ram[k.scratch..k.scratch + 32], 0u8)
+                wr(mut ram, k.scratch, old.h, 8)
+                wr(mut ram, k.scratch + 8, old.flags | old.mask << 32, 8)
+                give(mut k, mut ram, a[2], 32)?
+            }
+        }
+        417 => { fbsd_sigreturn(mut k, mut ram, a[0])?; fail Errno { e: JUSTRETURN } }
+        477 => { let va = mmap(mut k, mut ram, a)?; Hw.cr3(root); return va }
+        478 => return seek(mut k, a[0], a[1], a[2])?,
+        542 => pipe(mut k, mut ram, a[0], a[1])?,
+        551 | 552 => {
+            let n = if nr == 551 { k.files[fd_file(k, a[0])?].node } else { found(path(mut k, mut ram, a[0], a[1])?)? }
+            fbsd_stat(mut ram, k.nodes[n], n, k.scratch)
+            give(mut k, mut ram, a[if nr == 551 { 1u64 } else { 2 }], FBSD_STAT)?
+        }
+        554 => {
+            if a[3] != 0 { given(mut k, mut ram, a[3], k.files[fd_file(k, a[0])?].pos, 8)? }
+            return readdir(mut k, mut ram, a[0], a[1], a[2])?
+        }
+        563 => {
+            for i in 0..std.num.min(a[1], 256) { ram[k.scratch + i] = rnd(mut k.rng).to_u8() }
+            give(mut k, mut ram, a[0], std.num.min(a[1], 256))?
+            return std.num.min(a[1], 256)
+        }
+        191 | 192 | 513 => fail Errno { e: EINVAL }, // pathconf family: option not supported
+        569 => fail Errno { e: EINVAL }, // copy_file_range: callers fall back to read/write
+        _ => return nosys(nr)?,
+    }
+    0
+}

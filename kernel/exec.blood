@@ -5,14 +5,17 @@ namespace kernel
 const TRAMP: u64 = 0x7fff_ffff_e000
 const STACK: u64 = 0x100000
 
-@derive(Copy) struct Elf { entry: u64, phdr: u64, phnum: u64, end: u64 }
+@derive(Copy) struct Elf { abi: u64, entry: u64, phdr: u64, phnum: u64, end: u64 }
 
 /// Map every PT_LOAD of the image at physical `img` into `root`. Text and rodata alias the image when
 /// `share`; a segment that is both writable and executable, or needs an interpreter, is refused.
 fn load_elf(mut f: Frames, mut ram: [u8], root: u64, img: u64, size: u64, share: bool) -> Elf fails { Errno } {
-    // \x7fELF, 64-bit, little-endian, v1, ELFOSABI_FREEBSD; then ET_EXEC | EM_X86_64
-    if size < 64 || r64(ram, img) != 0x09010102464c457f || r32(ram, img + 16) != 0x003e0002 { fail Errno { e: ENOEXEC } }
-    let r = Elf { entry: r64(ram, img + 24), phdr: 0, phnum: r16(ram, img + 56), end: 0 }
+    // \x7fELF, 64-bit, little-endian, v1, brand; then ET_EXEC | EM_X86_64
+    let id = r64(ram, if size < 64 { 0 } else { img })
+    let abi = id >> 56
+    if size < 64 || id & 0xff_ffff_ffff_ffff != 0x010102464c457f || r32(ram, img + 16) != 0x003e0002 { fail Errno { e: ENOEXEC } }
+    if abi != NATIVE && (!COMPAT_FREEBSD || abi != FREEBSD) { fail Errno { e: ENOEXEC } }
+    let r = Elf { abi, entry: r64(ram, img + 24), phdr: 0, phnum: r16(ram, img + 56), end: 0 }
     let phoff = r64(ram, img + 32)
     if phoff > size || r.phnum * 56 > size - phoff || r.entry >= UMAX { fail Errno { e: ENOEXEC } }
     for i in 0..r.phnum {
@@ -49,7 +52,7 @@ fn build_stack(mut f: Frames, mut ram: [u8], root: u64, args: u64, len: u64, arg
     ucopy(mut f, mut ram, root, str, args, len, true)?
     let aux: [u64; 16] = [
         3, e.phdr, 4, 56, 5, e.phnum, 6, PAGE, 9, e.entry,
-        18, OSREL, // AT_OSRELDATE
+        18, if COMPAT_FREEBSD && e.abi == FREEBSD { FBSD_OSREL } else { 0 }, // AT_OSRELDATE
         19, 1, // AT_NCPUS
         0, 0,
     ]
@@ -67,7 +70,6 @@ fn build_stack(mut f: Frames, mut ram: [u8], root: u64, args: u64, len: u64, arg
     for v in aux { at = at + 8; uput(mut f, mut ram, root, at, v)? }
     base
 }
-const OSREL: u64 = 1500068
 
 /// Replace the current process image with file `node`; the arguments are already at `k.args`.
 fn exec(mut k: Kernel, mut ram: [u8], node: u64, len: u64, argc: u64, envc: u64) needs { Hw } fails { Errno } {
@@ -84,6 +86,7 @@ fn exec(mut k: Kernel, mut ram: [u8], node: u64, len: u64, argc: u64, envc: u64)
     let c = k.cur
     let old = k.procs[c].root
     k.procs[c].root = root
+    k.procs[c].abi = e.abi
     Hw.cr3(root)
     if old != 0 { drop_tree(mut k.f, mut ram, old, 4) }
     k.procs[c].brk0 = e.end

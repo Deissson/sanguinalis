@@ -1,6 +1,16 @@
 # Agent state
 
-All four milestones are done. Next step: none required; the natural follow-up is dynamic linking (see `BLOCKERS.md`).
+## Stage 3 (branch `sanguinalis-stage3`)
+
+Next step: milestone 2, dynamic FreeBSD binaries, copy-on-write and terminals.
+
+Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
+
+| Milestone | text 0 | data 0 | bss 0 | file 0 | text 1 | data 1 | bss 1 | file 1 | Acceptance |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 native ABI and toolchain | 21512 | 184 | 131584 | 25320 | 29587 | 184 | 131584 | 33512 | `scripts/test.sh`, `scripts/all.sh`, `scripts/smoke.sh` pass |
+
+## Stage 2 record
 
 ## Milestones and size gate (bytes)
 

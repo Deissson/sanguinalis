@@ -1,0 +1,146 @@
+/* The core tools in one program, chosen by argv[0]. */
+#include <sanguinalis.h>
+
+static const char *me;
+static int fail(const char *what)
+{
+	dprintf(2, "%s: %s: %s\n", me, what, strerror(errno));
+	return 1;
+}
+static int copy(int in, int out)
+{
+	static char b[16384];
+	ssize_t n;
+	while ((n = read(in, b, sizeof b)) > 0)
+		for (ssize_t o = 0, w; o < n; o += w)
+			if ((w = write(out, b + o, n - o)) < 0)
+				return -1;
+	return n;
+}
+
+static int echo(int c, char **v)
+{
+	int nl = !(c > 1 && !strcmp(v[1], "-n"));
+	for (int i = 2 - nl; i < c; i++)
+		printf(i + 1 < c ? "%s " : "%s", v[i]);
+	if (nl)
+		write(1, "\n", 1);
+	return 0;
+}
+static int cat(int c, char **v)
+{
+	int r = 0;
+	if (c < 2)
+		return copy(0, 1) < 0 ? fail("read") : 0;
+	for (int i = 1; i < c; i++) {
+		int fd = open(v[i], O_RDONLY);
+		if (fd < 0 || copy(fd, 1) < 0)
+			r = fail(v[i]);
+		close(fd);
+	}
+	return r;
+}
+static int ls(int c, char **v)
+{
+	int l = c > 1 && !strcmp(v[1], "-l"), r = 0;
+	static struct dirent d[64];
+	for (int i = 1 + l; i < c || i == 1 + l; i++) {
+		const char *p = i < c ? v[i] : ".";
+		struct stat st;
+		char f[160];
+		ssize_t n;
+		int fd = open(p, O_RDONLY);
+		if (fd < 0 || fstat(fd, &st) < 0) {
+			r = fail(p);
+			continue;
+		}
+		if (st.mode >> 12 != S_IFDIR)
+			printf(l ? "- %10lu %s\n" : "%.0lu%s\n", st.size, p);
+		else
+			while ((n = readdir(fd, d, sizeof d)) > 0)
+				for (struct dirent *e = d; (char *)e < (char *)d + n; e++) {
+					snprintf(f, sizeof f, "%s/%s", p, e->name);
+					if (!l)
+						printf("%s\n", e->name);
+					else if (stat(f, &st) < 0)
+						r = fail(f);
+					else
+						printf("%c %10lu %s\n", ".pc.d...-...s"[st.mode >> 12 & 15], st.size, e->name);
+				}
+		close(fd);
+	}
+	return r;
+}
+static int pwd(int c, char **v)
+{
+	char b[512];
+	if (!getcwd(b, sizeof b))
+		return fail("getcwd");
+	printf("%s\n", b);
+	return 0;
+}
+static int uname(int c, char **v)
+{
+	printf("Sanguinalis 0.3 x86_64\n");
+	return 0;
+}
+static int wc(int c, char **v)
+{
+	static char b[4096];
+	unsigned long lines = 0, bytes = 0;
+	for (ssize_t n; (n = read(0, b, sizeof b)) > 0; bytes += n)
+		for (ssize_t i = 0; i < n; i++)
+			lines += b[i] == '\n';
+	printf("%lu %lu\n", lines, bytes);
+	return 0;
+}
+static int killcmd(int c, char **v)
+{
+	int sig = c > 2 && v[1][0] == '-' ? atoi(v[1] + 1) : 15;
+	return c < 2 ? 2 : kill(atoi(v[c - 1]), sig) < 0 ? fail(v[c - 1]) : 0;
+}
+static int each(int c, char **v, int (*f)(const char *))
+{
+	int r = 0;
+	for (int i = 1; i < c; i++)
+		if (f(v[i]) < 0)
+			r = fail(v[i]);
+	return r;
+}
+static int mkdircmd(int c, char **v) { return each(c, v, mkdir); }
+static int rm(int c, char **v) { return each(c, v, unlink); }
+static int mv(int c, char **v) { return c != 3 ? 2 : rename(v[1], v[2]) < 0 ? fail(v[1]) : 0; }
+static int cp(int c, char **v)
+{
+	int in = c == 3 ? open(v[1], O_RDONLY) : -1, out;
+	if (in < 0)
+		return fail(c == 3 ? v[1] : "usage: cp from to");
+	if ((out = open(v[2], O_WRONLY | O_CREAT | O_TRUNC)) < 0 || copy(in, out) < 0)
+		return fail(v[2]);
+	return 0;
+}
+static int synccmd(int c, char **v) { return sync() < 0 ? fail("sync") : 0; }
+static int sleepcmd(int c, char **v) { return c < 2 ? 2 : nanosleep_ns(strtol(v[1], 0, 10) * 1000000000ul) < 0; }
+static int truecmd(int c, char **v) { return 0; }
+static int falsecmd(int c, char **v) { return 1; }
+
+static const struct { const char *name; int (*fn)(int, char **); } tools[] = {
+	{ "echo", echo }, { "cat", cat }, { "ls", ls }, { "pwd", pwd }, { "uname", uname }, { "wc", wc }, { "kill", killcmd },
+	{ "mkdir", mkdircmd }, { "rm", rm }, { "mv", mv }, { "cp", cp }, { "sync", synccmd }, { "sleep", sleepcmd },
+	{ "true", truecmd }, { "false", falsecmd },
+};
+
+int main(int argc, char **argv)
+{
+	me = strrchr(argv[0], '/') ? strrchr(argv[0], '/') + 1 : argv[0];
+	if (!strcmp(me, "box")) { /* no name: list them (scripts/image.sh links each one) */
+		for (unsigned i = 0; i < sizeof tools / sizeof *tools; i++)
+			printf("%s\n", tools[i].name);
+		return 0;
+	}
+	for (unsigned i = 0; i < sizeof tools / sizeof *tools; i++)
+		if (!strcmp(me, tools[i].name))
+			return tools[i].fn(argc, argv);
+	dprintf(2, "box: no tool named %s\n", me);
+	return 127;
+}

@@ -2,8 +2,9 @@
 # kernel/*.blood -> LLVM IR (blood) -> size-optimised kernel object (opt/llc) -> build/kernel.elf (lld)
 set -eu
 . "$(dirname "$0")/env.sh"
-O=$R/build
+O=$K
 mkdir -p "$O"
+"$R/scripts/config.sh"
 cd "$R/kernel"
 blood check
 blood build kernel.main --emit ir -o "$O/ir" >"$O/ir.log" || { cat "$O/ir.log"; exit 1; }
@@ -33,3 +34,10 @@ ld.lld -T link.ld --gc-sections --icf=all --build-id=none -z max-page-size=16 -M
 llvm-strip -s "$O/kernel.sym.elf" -o "$O/kernel.elf"
 llvm-size "$O/kernel.elf"
 echo "kernel.elf $(stat -c %s "$O/kernel.elf") bytes"
+# The compat flag must be all or nothing: no FreeBSD code or strings in a native kernel. Inlining hides names,
+# so also look at what is reachable before the inliner runs.
+opt -passes='internalize,function(sroa,sccp,simplifycfg),globaldce' -internalize-public-api-list=kboot,ktrap,kpanic "$O/all.bc" -o "$O/reach.bc"
+n=$({ llvm-nm "$O/reach.bc"; llvm-nm "$O/kernel.sym.elf"; } | grep -ci fbsd || :)
+if [ "${SANGUINALIS_COMPAT_FREEBSD:-0}" = 1 ]; then [ "$n" -gt 0 ]; else [ "$n" -eq 0 ] && ! grep -qa FreeBSD "$O/kernel.elf"; fi ||
+	{ echo "FreeBSD symbol gate failed: $n symbols" >&2; exit 1; }
+echo "FreeBSD compat symbols: $n"

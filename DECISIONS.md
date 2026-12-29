@@ -19,3 +19,13 @@ Each entry is the simplest reproducible option that met the goal; alternatives a
 15. **Large reservations.** One mapping may reserve at most 8 times the RAM size, so a single call cannot fill memory with page tables.
 16. **stdout and stderr share the serial console.** `scripts/smoke.sh` logs them together, with the exit status and ENOSYS trace next to them.
 17. **Size.** `-Oz`, internalised IR, section GC, ICF, no trap-site strings, and 16-byte file alignment (the PVH loader copies segments, so page-aligned file offsets are padding).
+
+## Stage 3
+
+18. **Branch.** `sanguinalis-stage3` starts from `main`, the latest green commit. The `sanguinalis-stage2` and `blood-os-poc` branches named in the brief do not exist.
+19. **Native ABI first; `SANGUINALIS_COMPAT_FREEBSD=0` is the default.** `kernel/sys.blood` holds the shared semantics, `kernel/native.blood` the native call table and `kernel/fbsd.blood` the optional personality. Entry 3 now describes that personality only.
+20. **Native call convention.** `syscall` with a dense number in `rax`, arguments in `rdi rsi rdx r10 r8 r9`, and a value or `-errno` back in `rax`. Flag, errno and signal numbers are the BSD ones; structures are fixed-size and native. The process start-up block is the usual argc/argv/envp/auxv. There are no native signal handlers: `kill` ends a process, and handlers exist only for FreeBSD programs.
+21. **Personality is chosen per program by its ELF brand** (`EI_OSABI`): `S` (0x53) for native, 9 for FreeBSD. Anything else, or 9 in a default build, is refused with ENOEXEC. The native `cc` brands its output, as BSD's `brandelf` does.
+22. **FreeBSD files live in `/compat/freebsd`** and shadow the same path for FreeBSD programs only, as FreeBSD does for its own compat ABIs.
+23. **Flags are generated constants.** `scripts/config.sh` writes `kernel/config.blood` (gitignored) and the optimiser drops what a false flag guards. `scripts/build.sh` fails if a native kernel has any FreeBSD function, before or after inlining, or the string "FreeBSD".
+24. **Native toolchain.** Target `x86_64-unknown-sanguinalis`, sysroot `build/sysroot`, driver `x86_64-unknown-sanguinalis-cc`: clang and lld with `-Oz`, LTO, section GC, static `ET_EXEC`, separate W^X segments. The libc is a small original one rather than FreeBSD's, whose start-up expects FreeBSD system calls; it keeps BSD numbers and names.

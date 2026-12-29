@@ -1,0 +1,54 @@
+/// The Sanguinalis native ABI. Number in rax, arguments in rdi rsi rdx r10 r8 r9; the result is in rax and
+/// values in -4095..-1 are negated errnos. Numbers are dense so the dispatch is one jump table.
+/// user/include/sanguinalis/syscall.h is the other half of this contract.
+namespace kernel
+
+fn native_syscall(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errno } {
+    let nr = k.tf[RAX]
+    let a: [u64; 6] = [k.tf[RDI], k.tf[RSI], k.tf[RDX], k.tf[R10], k.tf[R8], k.tf[R9]]
+    match nr {
+        0 => { exit(mut k, mut ram, (a[0] & 255) << 8); fail Errno { e: JUSTRETURN } }
+        1 | 2 => return rw(mut k, mut ram, fd_file(k, a[0])?, a[1], a[2], nr == 2)?,
+        3 => return open(mut k, mut ram, AT_FDCWD, a[0], a[1])?,
+        4 => fd_close(mut k, mut ram, a[0])?,
+        5 => return seek(mut k, a[0], a[1], a[2])?,
+        6 => { // stat(path or NULL, buf, fd)
+            let n = if a[0] == 0 { k.files[fd_file(k, a[2])?].node } else { found(path(mut k, mut ram, AT_FDCWD, a[0])?)? }
+            native_stat(mut ram, k.nodes[n], n, k.scratch)
+            give(mut k, mut ram, a[1], 32)?
+        }
+        7 => return readdir(mut k, mut ram, a[0], a[1], a[2])?,
+        8 => pipe(mut k, mut ram, a[0], a[1])?,
+        9 => return dup2(mut k, mut ram, a[0], a[1])?,
+        10 => return fork(mut k, mut ram)?,
+        11 => { execve(mut k, mut ram, a)?; fail Errno { e: JUSTRETURN } }
+        12 => return wait4(mut k, mut ram, a[0], a[1], a[2])?,
+        13 => { let va = mmap(mut k, mut ram, a)?; Hw.cr3(k.procs[k.cur].root); return va }
+        14 => mchange(mut k, mut ram, a[0], a[1], UNMAP, 0)?,
+        15 => mchange(mut k, mut ram, a[0], a[1], PROTECT, a[2])?,
+        16 => { let n = found(path(mut k, mut ram, AT_FDCWD, a[0])?)?; chdir(mut k, n)? }
+        17 => getcwd(mut k, mut ram, a[0], a[1])?,
+        18 => return k.procs[k.cur].pid,
+        19 => kill(mut k, a[0], a[1])?,
+        20 => return Hw.tsc(),
+        _ => return nosys(nr)?,
+    }
+    0
+}
+
+/// struct stat { u64 size, ino, mtime; u32 mode, nlink; }
+fn native_stat(mut ram: [u8], nd: Node, ino: u64, at: u64) {
+    wr(mut ram, at, if nd.kind == REG { nd.size } else { 0 }, 8)
+    wr(mut ram, at + 8, ino + 2, 8)
+    wr(mut ram, at + 16, 0, 8)
+    wr(mut ram, at + 24, nd.kind << 12 | (if nd.kind == CHR { 0o666u64 } else { 0o755 }), 4)
+    wr(mut ram, at + 28, 1, 4)
+}
+
+/// struct dirent { u32 ino; u8 kind, len; char name[58]; }: fixed 64 bytes, NUL-padded.
+fn native_dirent(mut ram: [u8], nd: Node, i: u64, at: u64) -> u64 {
+    std.slice.fill(mut ram[at..at + 64], 0u8)
+    wr(mut ram, at, i + 2 | nd.kind << 32 | nd.len << 40, 6)
+    for j in 0..nd.len { ram[at + 6 + j] = nd.name[j] }
+    64
+}

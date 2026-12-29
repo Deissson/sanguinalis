@@ -1,0 +1,180 @@
+/// The FreeBSD personality; each test is a no-op when it is compiled out.
+namespace kernel
+
+test "freebsd: boot loads init with the FreeBSD start-up contract" {
+    if !COMPAT_FREEBSD { return }
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(FREEBSD)
+        t_up(mut k, mut ram)?
+        assert k.tf[RIP] == TEXT + 0x100 && k.tf[CS] == 0x23 && k.tf[SS] == 0x1b
+        let sp = k.tf[RDI]
+        assert sp & 15 == 0 && k.tf[RSP] == sp - 8
+        assert t_u64(mut k, mut ram, sp)? == 2 // argc
+        let hi = t_u64(mut k, mut ram, sp + 16)?
+        assert t_u64(mut k, mut ram, hi)? & 0xffffff == 0x6968
+        assert t_u64(mut k, mut ram, sp + 24)? == 0 && t_u64(mut k, mut ram, sp + 32)? == 0 // argv, envp ends
+        assert t_u64(mut k, mut ram, sp + 40)? == 3 && t_u64(mut k, mut ram, sp + 48)? == TEXT + 64 // AT_PHDR
+        assert t_u64(mut k, mut ram, DATA)? == 0x1122334455667788 && t_u64(mut k, mut ram, DATA + 0x1000)? == 0
+        assert (try t_put(mut k, mut ram, TEXT, b"x")) is .Err(Errno { e: 14 })
+    }
+}
+
+test "freebsd: files: open, read, seek, stat, copy-up on write" {
+    if !COMPAT_FREEBSD { return }
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(FREEBSD)
+        t_up(mut k, mut ram)?
+        t_put(mut k, mut ram, DATA, b"/etc/../etc//motd\0")?
+        let fd = t_sys(mut k, mut ram, 499, [AT_FDCWD, DATA, 2, 0, 0, 0])?
+        assert fd == 3
+        assert t_sys(mut k, mut ram, 3, [fd, DATA + 64, 100, 0, 0, 0])? == 6
+        assert t_u64(mut k, mut ram, DATA + 64)? == 0x0a6f6c6c6568
+        assert t_sys(mut k, mut ram, 3, [fd, DATA + 64, 100, 0, 0, 0])? == 0
+        assert t_sys(mut k, mut ram, 478, [fd, 1, 0, 0, 0, 0])? == 1
+        assert t_sys(mut k, mut ram, 4, [fd, DATA, 1, 0, 0, 0])? == 1
+        assert ram[IMG + 0x3001] == 'e' // the boot image itself is never written
+        assert t_sys(mut k, mut ram, 551, [fd, DATA + 256, 0, 0, 0, 0])? == 0
+        assert t_u64(mut k, mut ram, DATA + 256 + 112)? == 6 && t_u64(mut k, mut ram, DATA + 256 + 24)? & 0xf000 == 0x8000
+        assert t_sys(mut k, mut ram, 6, [fd, 0, 0, 0, 0, 0])? == 0
+        assert (try t_sys(mut k, mut ram, 6, [fd, 0, 0, 0, 0, 0])) is .Err(Errno { e: 9 })
+    }
+}
+
+test "freebsd: getdirentries lists a directory once" {
+    if !COMPAT_FREEBSD { return }
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(FREEBSD)
+        t_up(mut k, mut ram)?
+        t_put(mut k, mut ram, DATA, b"/etc\0")?
+        let fd = t_sys(mut k, mut ram, 5, [DATA, 0, 0, 0, 0, 0])?
+        assert t_sys(mut k, mut ram, 554, [fd, DATA + 512, 512, DATA + 8, 0, 0])? == 32
+        let w = t_u64(mut k, mut ram, DATA + 512 + 16)?
+        assert w & 0xffff == 32 && w >> 16 & 255 == REG && w >> 32 & 0xffff == 4
+        assert t_u64(mut k, mut ram, DATA + 512 + 24)? & 0xffffffff == 0x64746f6d
+        assert t_sys(mut k, mut ram, 554, [fd, DATA + 512, 512, 0, 0, 0])? == 0
+    }
+}
+
+test "freebsd: console output and ENOSYS trace" {
+    if !COMPAT_FREEBSD { return }
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(FREEBSD)
+        t_up(mut k, mut ram)?
+        let _ = Tap.out()
+        t_put(mut k, mut ram, DATA, b"hey\n")?
+        assert t_sys(mut k, mut ram, 4, [1, DATA, 4, 0, 0, 0])? == 4
+        assert (try t_sys(mut k, mut ram, 999, [0, 0, 0, 0, 0, 0])) is .Err(Errno { e: 78 })
+        assert std.slice.eq(Tap.out(), b"hey\nENOSYS 999\n")
+    }
+}
+
+test "freebsd: fork, pipe, blocking read, exit and wait" {
+    if !COMPAT_FREEBSD { return }
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(FREEBSD)
+        t_up(mut k, mut ram)?
+        assert t_sys(mut k, mut ram, 542, [DATA, 0, 0, 0, 0, 0])? == 0
+        let fds = t_u64(mut k, mut ram, DATA)?
+        assert fds == 3 | 4 << 32
+        let kid = t_sys(mut k, mut ram, 2, [0, 0, 0, 0, 0, 0])?
+        assert kid == 2 && k.cur == 0
+        // the parent's read finds an empty pipe, rewinds, and the child runs with fork() == 0
+        let rip = k.tf[RIP]
+        let _ = t_sys(mut k, mut ram, 3, [3, DATA + 64, 16, 0, 0, 0])?
+        assert k.cur == 1 && k.tf[RAX] == 0 && k.procs[0].tf[RIP] == rip - 2
+        t_put(mut k, mut ram, DATA + 64, b"ping")?
+        assert t_sys(mut k, mut ram, 4, [4, DATA + 64, 4, 0, 0, 0])? == 4
+        let _ = t_sys(mut k, mut ram, 1, [7, 0, 0, 0, 0, 0])?
+        assert k.cur == 0 // back in the parent, about to re-execute read
+        k.tf[RIP] = k.tf[RIP] + 2
+        trap(mut k, mut ram)
+        assert k.tf[RAX] == 4 && t_u64(mut k, mut ram, DATA + 64)? == 0x676e6970
+        assert t_sys(mut k, mut ram, 7, [std.u64.MAX, DATA + 128, 0, 0, 0, 0])? == 2
+        assert t_u64(mut k, mut ram, DATA + 128)? == 0x700
+        assert (try t_sys(mut k, mut ram, 7, [std.u64.MAX, 0, 0, 0, 0, 0])) is .Err(Errno { e: 10 })
+    }
+}
+
+test "freebsd: page faults: lazy memory resumes, wild access is SIGSEGV" {
+    if !COMPAT_FREEBSD { return }
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(FREEBSD)
+        t_up(mut k, mut ram)?
+        k.tf[VEC] = 14
+        k.tf[ERR] = 6
+        Tap.set_cr2(DATA + 0x1008)
+        trap(mut k, mut ram)
+        assert Tap.code() == 999 && k.cur == 0
+        let _ = t_sys(mut k, mut ram, 2, [0, 0, 0, 0, 0, 0])?
+        let _ = t_sys(mut k, mut ram, 7, [std.u64.MAX, DATA, 0, 0, 0, 0])?
+        assert k.cur == 1 // the parent waits; the child touches an unmapped page
+        k.tf[VEC] = 14
+        k.tf[ERR] = 4
+        Tap.set_cr2(0x10)
+        trap(mut k, mut ram)
+        assert k.cur == 0 && k.procs[1].state == ZOMBIE && k.procs[1].status == 11
+    }
+}
+
+test "freebsd: a signal handler gets a sigframe and sigreturn restores the registers" {
+    if !COMPAT_FREEBSD { return }
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(FREEBSD)
+        t_up(mut k, mut ram)?
+        wr(mut ram, k.scratch, TEXT + 0x80, 8)
+        ucopy(mut k.f, mut ram, k.procs[0].root, DATA, k.scratch, 8, true)?
+        t_put(mut k, mut ram, DATA + 8, b"\x40\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0")?
+        assert t_sys(mut k, mut ram, 416, [30, DATA, 0, 0, 0, 0])? == 0
+        let sp = k.tf[RSP]
+        k.tf[RBP] = 0xbeef
+        let _ = t_sys(mut k, mut ram, 37, [1, 30, 0, 0, 0, 0])?
+        assert k.tf[RIP] == TRAMP && k.tf[RDI] == 30 && k.tf[RSP] & 15 == 0 && k.procs[0].mask == 1 << 29
+        assert t_u64(mut k, mut ram, k.tf[RSP])? == TEXT + 0x80
+        let uc = k.tf[RDX]
+        k.tf[RBP] = 0
+        let _ = t_sys(mut k, mut ram, 417, [uc, 0, 0, 0, 0, 0])?
+        assert k.tf[RBP] == 0xbeef && k.tf[RSP] == sp && k.procs[0].mask == 0 && k.tf[RIP] == TEXT + 0x100
+    }
+}
+
+test "freebsd: exec failure leaves the caller running" {
+    if !COMPAT_FREEBSD { return }
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(FREEBSD)
+        t_up(mut k, mut ram)?
+        let root = k.procs[0].root
+        t_put(mut k, mut ram, DATA, b"/etc/motd\0\0\0\0\0\0\0")?
+        assert (try t_sys(mut k, mut ram, 59, [DATA, DATA + 0x1000, DATA + 0x1000, 0, 0, 0])) is .Err(Errno { e: 8 })
+        assert k.procs[0].root == root
+    }
+}
+
+// Any syscall with hostile arguments must return to user mode. Left out: calls that may
+// rightly stop the only process (exit, fork, kill, sigsuspend, pipe); tests/abi.c sweeps those.
+test "freebsd: syscalls survive hostile arguments" (seed: u64) {
+    if !COMPAT_FREEBSD { return }
+    provide { FakeHw } {
+        let s = seed + 1
+        let nrs = [3u64, 4, 5, 6, 7, 12, 13, 17, 33, 54, 58, 59, 73, 74, 90, 92, 120, 121, 165, 202, 232, 326, 340, 416, 417, 477, 478, 489, 499, 551, 552, 554, 563]
+        let edge = [0u64, 1, 2, 3, 8, 0x1000, DATA, DATA + 0x17fc, TEXT, 0x7fff_ffff, 0x8000_0000, TRAMP, UMAX - 1, UMAX, 0x7fff_ffff_ffff_ffff, std.u64.MAX - 4095, std.u64.MAX, AT_FDCWD]
+        for _ in 0..20u64 {
+            let k = new_kernel()
+            let ram = t_boot(FREEBSD)
+            t_up(mut k, mut ram)?
+            for _ in 0..200u64 {
+                let a: [u64; 6] = [0; 6]
+                for i in 0..6u64 { a[i] = edge[t_pick(mut s, 18)] }
+                let _ = try { t_sys(mut k, mut ram, nrs[t_pick(mut s, 33)], a)? }
+                assert k.tf[RIP] < UMAX && k.tf[CS] == 0x23
+            }
+        }
+    }
+}

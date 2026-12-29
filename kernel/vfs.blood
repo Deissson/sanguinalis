@@ -44,7 +44,7 @@ fn walk(nodes: [Node], from: u64, path: [u8]) -> Walk fails { Errno } {
 
 fn mknode(mut nodes: [Node], dir: u64, name: [u8], kind: u64, base: u64, size: u64) -> u64 fails { Errno } {
     let n = name.len()
-    if n > 32 { fail Errno { e: ENAMETOOLONG } }
+    if n > 57 { fail Errno { e: ENAMETOOLONG } }
     for i in 1..NNODE {
         if nodes[i].kind == 0 {
             nodes[i].kind = kind
@@ -60,19 +60,19 @@ fn mknode(mut nodes: [Node], dir: u64, name: [u8], kind: u64, base: u64, size: u
     fail Errno { e: ENOSPC }
 }
 
-/// Boot image (scripts/mkramfs.py): u64 count, then 64-byte entries { path[48], offset, size },
+/// Boot image (scripts/mkramfs.py): u64 count, then 128-byte entries { path[112], offset, size },
 /// directories first with size == !0; file data is page-aligned so ELF text can be mapped in place.
 fn mount(mut nodes: [Node], ram: [u8], img: u64) fails { Errno } {
     nodes[0].kind = DIR
     for i in 0..r64(ram, img) {
-        let at = img + 64 + i * 64
+        let at = img + 64 + i * 128
         let n: u64 = 0
-        while n < 48 && ram[at + n] != 0 { n = n + 1 }
+        while n < 112 && ram[at + n] != 0 { n = n + 1 }
         let w = walk(nodes, 0, ram[at..at + n])?
-        let size = r64(ram, at + 56)
+        let size = r64(ram, at + 120)
         let dir = size == std.u64.MAX
         mknode(mut nodes, w.dir, ram[at + w.at..at + w.at + w.len], if dir { DIR } else { REG },
-            img + r64(ram, at + 48), if dir { 0 } else { size })?
+            img + r64(ram, at + 112), if dir { 0 } else { size })?
     }
     let dev = mknode(mut nodes, 0, b"dev", DIR, 0, 0)?
     mknode(mut nodes, dev, b"null", CHR, DEV_NULL, 0)?
@@ -171,33 +171,4 @@ fn file_close(mut k: Kernel, mut ram: [u8], fi: u64) {
         release(mut k.f, mut ram, k.nodes[i].base)
         k.nodes[i].kind = 0
     }
-}
-
-/// Fill a FreeBSD 15 `struct stat` at physical `at`.
-fn put_stat(mut ram: [u8], nd: Node, ino: u64, at: u64) {
-    std.slice.fill(mut ram[at..at + STAT], 0u8)
-    wr(mut ram, at + 8, ino + 2, 8)
-    wr(mut ram, at + 16, 1, 8)
-    wr(mut ram, at + 24, nd.kind << 12 | (if nd.kind == CHR { 0o666u64 } else { 0o755 }), 2)
-    wr(mut ram, at + 112, if nd.kind == REG { nd.size } else { 0 }, 8)
-    wr(mut ram, at + 120, (nd.size + 511) / 512, 8)
-    wr(mut ram, at + 128, PAGE, 4)
-}
-const STAT: u64 = 224
-
-/// Next `struct dirent` of directory `dir` at or after index `i`, written to `at`.
-/// Returns (record length or 0, next index).
-fn put_dirent(mut ram: [u8], nodes: [Node], dir: u64, from: u64, at: u64) -> (u64, u64) {
-    for i in from..NNODE {
-        let nd = nodes[i]
-        if i == 0 || nd.kind == 0 || nd.parent != dir { continue }
-        let len = (24 + nd.len + 8) & 0xff8
-        std.slice.fill(mut ram[at..at + len], 0u8)
-        wr(mut ram, at, i + 2, 8)
-        wr(mut ram, at + 8, i + 1, 8)
-        wr(mut ram, at + 16, len | nd.kind << 16 | nd.len << 32, 8)
-        for j in 0..nd.len { ram[at + 24 + j] = nd.name[j] }
-        return (len, i + 1)
-    }
-    (0, NNODE)
 }

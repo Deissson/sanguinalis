@@ -64,14 +64,16 @@ fn ktrap(mut k: Kernel, mut ram: [u8]) needs { Asm } { on_trap(mut k, mut ram) }
 fn trap(mut k: Kernel, mut ram: [u8]) needs { Hw } {
     let vec = k.tf[VEC]
     if vec == 0x80 {
-        // carry clear + rax = value, or carry set + rax = errno
-        let (cf, v) = try { (0u64, syscall(mut k, mut ram)?) } catch { Errno { e } => (1u64, e) }
+        // native: rax = value or -errno. FreeBSD: carry clear + value, or carry set + errno.
+        let fbsd = COMPAT_FREEBSD && k.procs[k.cur].abi == FREEBSD
+        let (cf, v) = try { (0u64, if fbsd { fbsd_syscall(mut k, mut ram)? } else { native_syscall(mut k, mut ram)? }) }
+            catch { Errno { e } => (1u64, e) }
         if cf != 0 && v == BLOCK {
             k.tf[RIP] = k.tf[RIP] - 2 // back onto the syscall instruction
             resched(mut k)
         } else if cf == 0 || v != JUSTRETURN {
-            k.tf[RAX] = v
-            k.tf[RFLAGS] = k.tf[RFLAGS] & 0xffff_fffe | cf
+            k.tf[RAX] = if fbsd || cf == 0 { v } else { 0u64.wrapping_sub(v) }
+            if fbsd { k.tf[RFLAGS] = k.tf[RFLAGS] & 0xffff_fffe | cf }
         }
     } else if vec == 14 && k.tf[ERR] & 1 == 0 {
         // not-present: materialise a lazy page, else SIGSEGV
@@ -98,12 +100,12 @@ fn panic(vec: u32, pc: u64) needs { Hw } {
 fn new_kernel() -> Kernel {
     let sig = Sig { h: 0, flags: 0, mask: 0 }
     let p = Proc {
-        tf: [0; 22], fpu: [0; 512], fs: 0, state: 0, pid: 0, ppid: 0, status: 0, root: 0, brk0: 0, brk: 0,
+        tf: [0; 22], fpu: [0; 512], fs: 0, state: 0, pid: 0, ppid: 0, status: 0, abi: 0, root: 0, brk0: 0, brk: 0,
         mtop: 0, cwd: 0, cloexec: 0, pend: 0, mask: 0, omask: 0, susp: 0, fds: [0; 24], sig: [sig; 32],
     }
     Kernel {
         tf: [0; 22], procs: [p; 16], files: [File { refs: 0, node: 0, mode: 0, pos: 0 }; 64],
-        nodes: [Node { kind: 0, parent: 0, base: 0, size: 0, cap: 0, len: 0, name: [0; 32] }; 96],
+        nodes: [Node { kind: 0, parent: 0, base: 0, size: 0, cap: 0, len: 0, name: [0; 64] }; 96],
         f: Frames { next: 0, end: 0, free: 0 }, cur: 0, pids: 0, kroot: 0, scratch: 0, args: 0, tramp: 0, rng: 0,
     }
 }

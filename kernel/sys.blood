@@ -1,4 +1,5 @@
-/// FreeBSD 15 amd64 syscall translation. Numbers follow sys/kern/syscalls.master.
+/// System-call semantics shared by both ABIs: native.blood is the native table, fbsd.blood the optional
+/// FreeBSD personality. Flag, errno and signal *numbers* are the BSD ones in both; layouts are not shared.
 namespace kernel
 
 /// Internal results: BLOCK restarts the syscall after a switch, JUSTRETURN leaves the trap frame alone.
@@ -22,21 +23,6 @@ fn rw(mut k: Kernel, mut ram: [u8], fi: u64, va: u64, n: u64, out: bool) -> u64 
             m == want || out
         } catch { Errno { e } => { if done == 0 { fail Errno { e } }; false } }
         if !m { break }
-    }
-    done
-}
-
-/// readv/writev.
-fn rwv(mut k: Kernel, mut ram: [u8], fi: u64, iov: u64, cnt: u64, out: bool) -> u64 needs { Hw } fails { Errno } {
-    let done: u64 = 0
-    if cnt > 1024 { fail Errno { e: EINVAL } }
-    for i in 0..cnt {
-        let va = uget(mut k, mut ram, iov, i * 16)?
-        let n = uget(mut k, mut ram, iov, i * 16 + 8)?
-        if n == 0 { continue }
-        let m = try { rw(mut k, mut ram, fi, va, n, out)? } catch { Errno { e } => { if done == 0 { fail Errno { e } }; 0 } }
-        done = done + m
-        if m < n { break }
     }
     done
 }
@@ -65,6 +51,14 @@ fn path(mut k: Kernel, mut ram: [u8], at: u64, va: u64) -> Walk fails { Errno } 
     let p = k.scratch + PATH
     let n = ustr(mut k.f, mut ram, k.procs[k.cur].root, va, p, PAGE - PATH)?
     let from = if at.to_i32() == -100 || ram[p] == 47 { k.procs[k.cur].cwd } else { k.files[fd_file(k, at)?].node }
+    if COMPAT_FREEBSD && k.procs[k.cur].abi == FREEBSD && ram[p] == 47 {
+        // like FreeBSD's own compat ABIs: an existing /compat/freebsd/<path> shadows <path>
+        if n > 1 && (try walk(k.nodes, 0, b"/compat/freebsd")) is .Ok(c) {
+            if c.node != NONE && (try walk(k.nodes, c.node, ram[p + 1..p + n])) is .Ok(w) {
+                if w.node != NONE { return Walk { at: w.at + 1, ..w } }
+            }
+        }
+    }
     walk(k.nodes, from, ram[p..p + n])?
 }
 
@@ -148,46 +142,6 @@ fn mmap(mut k: Kernel, mut ram: [u8], a: [u64; 6]) -> u64 fails { Errno } {
 }
 const ENOTSUP: u64 = 45
 
-/// __sysctl by numeric MIB; values uname(3), sysconf(3) and libc start-up ask for.
-fn sysctl(mut k: Kernel, mut ram: [u8], a: [u64; 6]) fails { Errno } {
-    let mib = uget(mut k, mut ram, a[0], 0)?
-    let s = k.scratch
-    let str: [u8] = match (mib & 0xff) << 8 | mib >> 32 & 0xffff_ffff {
-        0x101 => b"FreeBSD\0",
-        0x102 => b"15.0-RELEASE\0",
-        0x104 => b"sanguinalis (FreeBSD 15.0 ABI)\0",
-        0x10a => b"blood\0",
-        0x601 | 0x60b => b"amd64\0",
-        0x118 => b"\xa4\xe3\x16\0", // osreldate 1500068
-        0x603 => b"\x01\0\0\0",
-        0x607 => b"\0\x10\0\0",
-        _ => b"",
-    }
-    let n = str.len()
-    for i in 0..n { ram[s + i] = str[i] }
-    if n == 0 { fail Errno { e: ENOENT } }
-    if a[2] != 0 {
-        if a[3] == 0 || uget(mut k, mut ram, a[3], 0)? < n { fail Errno { e: ENOMEM } }
-        give(mut k, mut ram, a[2], n)?
-    }
-    if a[3] != 0 { given(mut k, mut ram, a[3], n, 8)? }
-}
-
-fn fcntl(mut k: Kernel, fd: u64, cmd: u64, arg: u64) -> u64 fails { Errno } {
-    let fi = fd_file(k, fd)?
-    let c = k.cur
-    let bit: u64 = 1 << fd
-    match cmd {
-        0 | 17 => return fd_new(mut k, fi, arg, cmd == 17)?, // F_DUPFD[_CLOEXEC]
-        1 => return k.procs[c].cloexec >> fd & 1,
-        2 => k.procs[c].cloexec = (k.procs[c].cloexec | bit) ^ (if arg & 1 != 0 { 0 } else { bit }),
-        3 => return k.files[fi].mode & 0xffff,
-        4 => k.files[fi].mode = k.files[fi].mode & 3 | arg & 0xfffc,
-        _ => fail Errno { e: EINVAL },
-    }
-    0
-}
-
 fn getcwd(mut k: Kernel, mut ram: [u8], va: u64, size: u64) fails { Errno } {
     // built backwards from the end of the path buffer
     let end = k.scratch + PAGE
@@ -206,169 +160,89 @@ fn getcwd(mut k: Kernel, mut ram: [u8], va: u64, size: u64) fails { Errno } {
     ucopy(mut k.f, mut ram, k.procs[k.cur].root, va, at, end - at, true)?
 }
 
-fn syscall(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errno } {
-    let nr = k.tf[RAX]
-    let a: [u64; 6] = [k.tf[RDI], k.tf[RSI], k.tf[RDX], k.tf[7], k.tf[9], k.tf[8]]
-    if nr == 0 || nr == 198 { // syscall(2), __syscall(2): number first, sixth argument on the stack
-        nr = a[0]
-        a = [a[1], a[2], a[3], a[4], a[5], uget(mut k, mut ram, k.tf[RSP], 8) ?? 0]
+
+fn chdir(mut k: Kernel, n: u64) fails { Errno } {
+    if k.nodes[n].kind != DIR { fail Errno { e: ENOTDIR } }
+    k.procs[k.cur].cwd = n
+}
+
+fn kill(mut k: Kernel, pid: u64, sig: u64) fails { Errno } {
+    let hit = false
+    for i in 0..NPROC {
+        if k.procs[i].state != RUN || k.procs[i].pid != pid { continue }
+        hit = true
+        if sig != 0 && sig <= 32 { raise(mut k.procs[i], sig) }
     }
-    let c = k.cur
-    let root = k.procs[c].root
-    match nr {
-        1 => { exit(mut k, mut ram, (a[0] & 255) << 8); fail Errno { e: JUSTRETURN } }
-        2 | 66 => return fork(mut k, mut ram)?,
-        3 | 4 => return rw(mut k, mut ram, fd_file(k, a[0])?, a[1], a[2], nr == 4)?,
-        5 => return open(mut k, mut ram, AT_FDCWD, a[0], a[1])?,
-        499 => return open(mut k, mut ram, a[0], a[1], a[2])?,
-        6 => fd_close(mut k, mut ram, a[0])?,
-        7 => return wait4(mut k, mut ram, a[0], a[1], a[2])?,
-        12 | 13 => { // chdir, fchdir
-            let n = if nr == 13 { k.files[fd_file(k, a[0])?].node } else { found(path(mut k, mut ram, AT_FDCWD, a[0])?)? }
-            if k.nodes[n].kind != DIR { fail Errno { e: ENOTDIR } }
-            k.procs[c].cwd = n
-        }
-        17 => { // break: returns the new break; an address below the data segment is a query
-            let end = a[0]
-            if end < k.procs[c].brk0 { return k.procs[c].brk }
-            if end >= k.procs[c].mtop { fail Errno { e: ENOMEM } }
-            let new = (end + 4095) & ADDR
-            let old = k.procs[c].brk
-            if new > old { remap(mut k.f, mut ram, root, old, new, RESERVE, prot_bits(3)?)? }
-            else { remap(mut k.f, mut ram, root, new, old, UNMAP, 0)? }
-            k.procs[c].brk = new
-            Hw.cr3(root)
-            return end
-        }
-        20 => return k.procs[c].pid,
-        39 => return k.procs[c].ppid,
-        24 | 25 | 43 | 47 | 75 | 253 => {} // uid/gid 0, madvise, issetugid
-        33 | 489 => { let _ = found(path(mut k, mut ram, if nr == 33 { AT_FDCWD } else { a[0] }, a[if nr == 33 { 0u64 } else { 1 }])?)? }
-        37 => {
-            let hit = false
-            for i in 0..NPROC {
-                if k.procs[i].state != RUN || k.procs[i].pid != a[0] { continue }
-                hit = true
-                if a[1] != 0 && a[1] <= 32 { raise(mut k.procs[i], a[1]) }
-            }
-            if !hit { fail Errno { e: ESRCH } }
-        }
-        54 => { let _ = fd_file(k, a[0])?; fail Errno { e: ENOTTY } }
-        58 => { let _ = found(path(mut k, mut ram, AT_FDCWD, a[0])?)?; fail Errno { e: EINVAL } } // no symlinks
-        59 => { execve(mut k, mut ram, a)?; fail Errno { e: JUSTRETURN } }
-        73 | 74 => {
-            if a[1] >= UMAX || a[0] >= UMAX { fail Errno { e: EINVAL } }
-            let end = (a[0] + a[1] + 4095) & ADDR
-            remap(mut k.f, mut ram, root, a[0], end, if nr == 73 { UNMAP } else { PROTECT }, if nr == 73 { 0 } else { prot_bits(a[2])? })?
-            Hw.cr3(root)
-        }
-        90 => {
-            let fi = fd_file(k, a[0])?
-            if a[1] >= NFD { fail Errno { e: EBADF } }
-            if a[0] != a[1] { fd_close(mut k, mut ram, a[1]) ?? (); return fd_new(mut k, fi, a[1], false)? }
-            return a[1]
-        }
-        92 => return fcntl(mut k, a[0], a[1], a[2])?,
-        120 | 121 => return rwv(mut k, mut ram, fd_file(k, a[0])?, a[1], a[2], nr == 121)?,
-        165 => { // sysarch(AMD64_SET_FSBASE | AMD64_SET_TLSBASE, &base)
-            let v = uget(mut k, mut ram, a[1], 0)?
-            if a[0] != 129 && a[0] != 136 || v >= UMAX { fail Errno { e: EINVAL } }
-            Hw.set_fsbase(v)
-        }
-        202 => sysctl(mut k, mut ram, a)?,
-        232 => { // clock_gettime: uptime from the TSC, taken as 1 GHz
-            let t = Hw.tsc()
-            wr(mut ram, k.scratch, t / 1_000_000_000, 8)
-            wr(mut ram, k.scratch + 8, t % 1_000_000_000, 8)
-            give(mut k, mut ram, a[1], 16)?
-        }
-        326 => getcwd(mut k, mut ram, a[0], a[1])?,
-        340 => {
-            let old = k.procs[c].mask
-            if a[1] != 0 {
-                let m = uget(mut k, mut ram, a[1], 0)?
-                k.procs[c].mask = (match a[0] { 1 => old | m, 2 => old & (m ^ std.u64.MAX), _ => m }) & UNBLOCKABLE
-            }
-            if a[2] != 0 { std.slice.fill(mut ram[k.scratch..k.scratch + 16], 0u8); wr(mut ram, k.scratch, old, 8); give(mut k, mut ram, a[2], 16)? }
-        }
-        341 => { // sigsuspend
-            let m = uget(mut k, mut ram, a[0], 0)? & UNBLOCKABLE
-            if k.procs[c].pend & (m ^ std.u64.MAX) == 0 { fail Errno { e: BLOCK } }
-            k.procs[c].omask = k.procs[c].mask
-            k.procs[c].susp = 1
-            k.procs[c].mask = m
-            fail Errno { e: EINTR }
-        }
-        416 => {
-            let i = a[0].wrapping_sub(1)
-            if i >= 32 || i == 8 || i == 16 { fail Errno { e: EINVAL } }
-            let old = k.procs[c].sig[i]
-            if a[1] != 0 {
-                let w = uget(mut k, mut ram, a[1], 8)?
-                k.procs[c].sig[i] = Sig { h: uget(mut k, mut ram, a[1], 0)?, flags: w & 0xffff_ffff, mask: w >> 32 & UNBLOCKABLE }
-            }
-            if a[2] != 0 {
-                std.slice.fill(mut ram[k.scratch..k.scratch + 32], 0u8)
-                wr(mut ram, k.scratch, old.h, 8)
-                wr(mut ram, k.scratch + 8, old.flags | old.mask << 32, 8)
-                give(mut k, mut ram, a[2], 32)?
-            }
-        }
-        417 => { sigreturn(mut k, mut ram, a[0])?; fail Errno { e: JUSTRETURN } }
-        477 => { let va = mmap(mut k, mut ram, a)?; Hw.cr3(root); return va }
-        478 => {
-            let fi = fd_file(k, a[0])?
-            let nd = k.nodes[k.files[fi].node]
-            if nd.kind == FIFO { fail Errno { e: ESPIPE } }
-            let from = match a[2] { 0 => 0u64, 1 => k.files[fi].pos, 2 => nd.size, _ => fail Errno { e: EINVAL } }
-            let pos = from.wrapping_add(a[1])
-            if pos >= UMAX { fail Errno { e: EINVAL } }
-            k.files[fi].pos = pos
-            return pos
-        }
-        542 => {
-            let pg = frame(mut k.f, mut ram)?
-            let n = mknode(mut k.nodes, NONE, b"", FIFO, pg, 0)?
-            let r = fd_open(mut k, n, a[1] & 0x100000)?
-            let w = fd_open(mut k, n, a[1] & 0x100000 | 1)?
-            given(mut k, mut ram, a[0], r | w << 32, 8)?
-        }
-        551 | 552 => {
-            let n = if nr == 551 { k.files[fd_file(k, a[0])?].node } else { found(path(mut k, mut ram, a[0], a[1])?)? }
-            put_stat(mut ram, k.nodes[n], n, k.scratch)
-            give(mut k, mut ram, a[if nr == 551 { 1u64 } else { 2 }], STAT)?
-        }
-        554 => {
-            let fi = fd_file(k, a[0])?
-            let dir = k.files[fi].node
-            if k.nodes[dir].kind != DIR { fail Errno { e: EINVAL } }
-            if a[1] >= UMAX { fail Errno { e: EFAULT } }
-            let done: u64 = 0
-            let at = std.num.min(k.files[fi].pos, NNODE)
-            if a[3] != 0 { given(mut k, mut ram, a[3], at, 8)? }
-            while true {
-                let (len, next) = put_dirent(mut ram, k.nodes, dir, at, k.scratch)
-                if len == 0 || done + len > a[2] { break }
-                give(mut k, mut ram, a[1] + done, len)?
-                done = done + len
-                at = next
-            }
-            k.files[fi].pos = at
-            return done
-        }
-        563 => {
-            for i in 0..std.num.min(a[1], 256) { ram[k.scratch + i] = rnd(mut k.rng).to_u8() }
-            give(mut k, mut ram, a[0], std.num.min(a[1], 256))?
-            return std.num.min(a[1], 256)
-        }
-        191 | 192 | 513 => fail Errno { e: EINVAL }, // pathconf family: option not supported
-        569 => fail Errno { e: EINVAL }, // copy_file_range: callers fall back to read/write
-        _ => {
-            puts(b"ENOSYS ")
-            num(nr, 10)
-            puts(b"\n")
-            fail Errno { e: ENOSYS }
-        }
+    if !hit { fail Errno { e: ESRCH } }
+}
+
+/// munmap and mprotect.
+fn mchange(mut k: Kernel, mut ram: [u8], va: u64, len: u64, op: u64, prot: u64) needs { Hw } fails { Errno } {
+    if len >= UMAX || va >= UMAX { fail Errno { e: EINVAL } }
+    let root = k.procs[k.cur].root
+    remap(mut k.f, mut ram, root, va, (va + len + 4095) & ADDR, op, if op == UNMAP { 0 } else { prot_bits(prot)? })?
+    Hw.cr3(root)
+}
+
+fn dup2(mut k: Kernel, mut ram: [u8], from: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let fi = fd_file(k, from)?
+    if to >= NFD { fail Errno { e: EBADF } }
+    if from != to { fd_close(mut k, mut ram, to) ?? (); return fd_new(mut k, fi, to, false)? }
+    to
+}
+
+fn seek(mut k: Kernel, fd: u64, off: u64, whence: u64) -> u64 fails { Errno } {
+    let fi = fd_file(k, fd)?
+    let nd = k.nodes[k.files[fi].node]
+    if nd.kind == FIFO { fail Errno { e: ESPIPE } }
+    let from = match whence { 0 => 0u64, 1 => k.files[fi].pos, 2 => nd.size, _ => fail Errno { e: EINVAL } }
+    let pos = from.wrapping_add(off)
+    if pos >= UMAX { fail Errno { e: EINVAL } }
+    k.files[fi].pos = pos
+    pos
+}
+
+/// Both descriptors as a pair of u32 at user `va`; `fl` may hold O_CLOEXEC.
+fn pipe(mut k: Kernel, mut ram: [u8], va: u64, fl: u64) fails { Errno } {
+    let pg = frame(mut k.f, mut ram)?
+    let n = mknode(mut k.nodes, NONE, b"", FIFO, pg, 0)?
+    let r = fd_open(mut k, n, fl & 0x100000)?
+    let w = fd_open(mut k, n, fl & 0x100000 | 1)?
+    given(mut k, mut ram, va, r | w << 32, 8)?
+}
+
+/// Next used child of directory `dir` at or after table index `i` (NNODE when there is none).
+fn next_child(nodes: [Node], dir: u64, from: u64) -> u64 {
+    for i in std.num.max(from, 1)..NNODE { if nodes[i].kind != 0 && nodes[i].parent == dir { return i } }
+    NNODE
+}
+
+/// Fill user memory with directory records from either ABI's `record` layout; returns the bytes written.
+fn readdir(mut k: Kernel, mut ram: [u8], fd: u64, va: u64, n: u64) -> u64 fails { Errno } {
+    let fi = fd_file(k, fd)?
+    let dir = k.files[fi].node
+    if k.nodes[dir].kind != DIR { fail Errno { e: EINVAL } }
+    if va >= UMAX { fail Errno { e: EFAULT } }
+    let done: u64 = 0
+    let at = k.files[fi].pos
+    while true {
+        let i = next_child(k.nodes, dir, at)
+        if i == NNODE { break }
+        let len = if COMPAT_FREEBSD && k.procs[k.cur].abi == FREEBSD { fbsd_dirent(mut ram, k.nodes[i], i, k.scratch) }
+            else { native_dirent(mut ram, k.nodes[i], i, k.scratch) }
+        if done + len > n { break }
+        give(mut k, mut ram, va + done, len)?
+        done = done + len
+        at = i + 1
     }
-    0
+    k.files[fi].pos = at
+    done
+}
+
+/// Trace and refuse an unknown call: the one ENOSYS path.
+fn nosys(nr: u64) -> u64 needs { Hw } fails { Errno } {
+    puts(b"ENOSYS ")
+    num(nr, 10)
+    puts(b"\n")
+    fail Errno { e: ENOSYS }
 }

@@ -1,13 +1,16 @@
-echo "rc: pid $$ on $(uname -srm)"
-ls -la /
-ls /bin | cat
+# Exercised by scripts/smoke.sh with the native shell and tools.
+echo "rc: pid $$ on" 'Sanguinalis'
+uname
+ls -l /
+ls /bin | cat | wc
 echo redirected > /tmp/out; echo again >> /tmp/out; cat < /tmp/out
-cd /etc; echo "cwd $(/bin/pwd)"
-i=0; while [ $i -lt 3 ]; do i=$((i+1)); echo "loop $i"; done
-nologin >/dev/null 2>&1; echo "nologin status $?"
-(exit 3); echo "subshell status $?"
-trap 'echo "caught USR1"' USR1; kill -USR1 $$
+cd /etc; echo "cwd is"; pwd
+false; echo "false status $?"
+false || true && echo "and-or ok"
+X=value; echo "var $X" # comment
+sh -c 'exit 3'; echo "child status $?"
 echo background & wait; echo "waited $?"
-/bin/nosuch; echo "missing status $?"
+nosuch 2>/tmp/err; echo "missing status $?"; cat /tmp/err
+cat /nope 2>&1 | cat
 cd /; abi; echo "abi status $?"
 exit 5

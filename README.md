@@ -1,13 +1,13 @@
 # sanguinalis
 
-A small freestanding x86-64 kernel written in [Blood](https://github.com/anomalyco/blood) that runs static FreeBSD 15.0/amd64 programs under QEMU. It is a proof of concept, not a secure or complete operating system.
+A small freestanding x86-64 kernel written in [Blood](https://github.com/anomalyco/blood) with its own small native ABI and userland. An optional build flag adds FreeBSD 15.0/amd64 programs. It is a proof of concept, not a secure or complete operating system.
 
 ```sh
 scripts/setup.sh    # once: toolchain, QEMU and FreeBSD files into .toolchain/ (needs clang, lld, llvm, git, curl, python3, apt-get)
 scripts/test.sh     # host-side check and tests
-scripts/build.sh    # build/kernel.elf
-scripts/image.sh    # build/ramfs.img
-scripts/run.sh /bin/ls -la /
+scripts/all.sh      # native sysroot and userland, then both kernels and boot images
+scripts/run.sh /bin/sh                                                        # native shell on the serial console
+SANGUINALIS_COMPAT_FREEBSD=1 scripts/run.sh /compat/freebsd/bin/ls -la /      # a FreeBSD program
 scripts/smoke.sh    # boot every test case and check the results
 ```
 

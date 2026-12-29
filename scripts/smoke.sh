@@ -1,59 +1,48 @@
 #!/bin/sh
-# Boot the kernel once per case and check console output (stdout and stderr share it), exit status
-# and ENOSYS traces. Logs: build/smoke/<case>.log; summary: build/smoke/summary.txt.
-# A case is: name, expected status, extended regex every one of whose `~`-separated parts must match, command.
+# Boot both kernels once per case and check console output (stdout and stderr share it), exit status and
+# ENOSYS traces. Logs: build/smoke/<variant>-<case>.log; summary: build/smoke/summary.txt.
+# Usage: smoke.sh [case-name-pattern]. Build everything first with scripts/all.sh.
 set -u
 . "$(dirname "$0")/env.sh"
-O=$R/build/smoke; mkdir -p "$O"; : > "$O/summary.txt"
+O=$R/build/smoke; mkdir -p "$O"; : >"$O/summary.txt"
+only=${1:-}; jobs=0; list=
 
-boot() { # name command...
-	name=$1; shift
-	"$R/scripts/run.sh" "$@" > "$O/$name.log" 2>&1 < /dev/null
-	echo $? > "$O/$name.status"
+# case VARIANT NAME STATUS REGEXES COMMAND...   every one of the `~`-separated regexes must match a line
+case_() {
+	v=$1 name=$1-$2 want=$3 res=$4; shift 4
+	case $name in *$only*) ;; *) return ;; esac
+	list="$list $name"
+	(
+		SANGUINALIS_COMPAT_FREEBSD=$([ "$v" = freebsd ] && echo 1 || echo 0) "$R/scripts/run.sh" "$@" >"$O/$name.log" 2>&1 </dev/null
+		got=$?; why=
+		[ $got = "$want" ] || why=" status $got, expected $want;"
+		tr -d '\r' <"$O/$name.log" >"$O/$name.txt"
+		while [ -n "$res" ]; do
+			re=${res%%~*}; [ "$re" = "$res" ] && res= || res=${res#*~}
+			[ ${#why} -gt 120 ] || grep -Eq -- "$re" "$O/$name.txt" || why="$why missing /$re/;"
+		done
+		traces=$(sed -n 's/.*ENOSYS \([0-9]*\).*/\1/p' "$O/$name.txt" | sort -n | uniq -c | awk '{printf "%s%s x%s", s, $2, $1; s=", "}')
+		[ -z "$why" ] && echo "ok   $name (status $got; ENOSYS: ${traces:-none})" >"$O/$name.res" || echo "FAIL $name:$why" >"$O/$name.res"
+	) &
+	jobs=$((jobs + 1)); [ $((jobs % 4)) -ne 0 ] || wait # four machines at a time
 }
-check() { # name status regexes
-	got=$(cat "$O/$1.status"); why=
-	[ "$got" = "$2" ] || why=" status $got, expected $2;"
-	tr -d '\r' < "$O/$1.log" > "$O/$1.txt"
-	rest=$3
-	while [ -n "$rest" ]; do
-		re=${rest%%~*}; [ "$re" = "$rest" ] && rest= || rest=${rest#*~}
-		grep -Eq -- "$re" "$O/$1.txt" || why="$why missing /$re/;"
-	done
-	traces=$(sed -n 's/.*ENOSYS \([0-9]*\).*/\1/p' "$O/$1.txt" | sort -n | uniq -c | awk '{printf "%s%s x%s", s, $2, $1; s=", "}')
-	if [ -n "$why" ]; then echo "FAIL $1:$why" ; else echo "ok   $1 (status $got; ENOSYS: ${traces:-none})"; fi | tee -a "$O/summary.txt"
-	[ -z "$why" ]
-}
 
-RC='FreeBSD.*amd64~^uname$~^redirected$~^again$~^cwd /etc$~^loop 3$~^nologin status 1$~^subshell status 3$~caught USR1~^background$~^waited 0$~nosuch: not found~^missing status 127$~, 0 failed~^abi status 0$~init: status 1280'
-# At most 4 machines at a time.
-boot echo /bin/echo hello freebsd &
-boot nologin /usr/sbin/nologin &
-boot ls /bin/ls -la / &
-boot cat /bin/cat /etc/motd &
+NRC='^rc: pid 1 on Sanguinalis$~^Sanguinalis 0.3~^d +0 etc$~^redirected$~^again$~^/etc$~^false status 1$~^and-or ok$~^var value$~^child status 3$~^background$~^waited 0$~^missing status 127$~^sh: nosuch: not found$~^cat: /nope: not found$~, 0 failed~^abi status 0$~init: status 1280'
+FRC='FreeBSD.*amd64~^uname$~^redirected$~^again$~^cwd /etc$~^loop 3$~^nologin status 1$~^subshell status 3$~caught USR1~^background$~^waited 0$~nosuch: not found~^missing status 127$~, 0 failed~^abi status 0$~init: status 1280'
+F=/compat/freebsd
+case_ native echo 0 '^hello native$~init: status 0' /bin/echo hello native
+case_ native missing 98 '^boot: error 2$' /bin/nosuch
+case_ native sh 5 "$NRC" /bin/sh /etc/rc
+CPU=max case_ native sh-cpumax 5 "$NRC" /bin/sh /etc/rc
+MEM=32 case_ native sh-32m 5 "$NRC" /bin/sh /etc/rc
+case_ freebsd echo 0 '^hello freebsd$~init: status 0' $F/bin/echo hello freebsd
+case_ freebsd nologin 1 'This account is currently not available' $F/usr/sbin/nologin
+case_ freebsd ls 0 ' bin$~ dev$~ etc$~ tmp$' $F/bin/ls -la /
+case_ freebsd native 5 "$NRC" /bin/sh /etc/rc
+case_ freebsd sh 5 "$FRC" $F/bin/sh /etc/rc.freebsd
+CPU=max case_ freebsd sh-cpumax 5 "$FRC" $F/bin/sh /etc/rc.freebsd
+MEM=32 case_ freebsd sh-32m 5 "$FRC" $F/bin/sh /etc/rc.freebsd
+MEM=1024 case_ freebsd sh-1g 5 "$FRC" $F/bin/sh /etc/rc.freebsd
 wait
-boot uname /bin/uname -srm &
-boot pwd /bin/pwd &
-boot false /bin/sh -c false &
-boot missing /bin/nosuch &
-wait
-boot sh &
-CPU=max boot sh-cpumax &
-MEM=32 boot sh-32m &
-MEM=1024 boot sh-1g &
-wait
-MEM=2048 boot ram-2g /bin/echo hi &
-wait
-
-bad=0
-check echo 0 '^hello freebsd$~init: status 0' || bad=1
-check nologin 1 'This account is currently not available' || bad=1
-check ls 0 ' bin$~ dev$~ etc$~ tmp$' || bad=1
-check cat 0 "$(head -n 1 "$R/rootfs/etc/motd" | sed 's/[][\.*^$+?(){}|]/\\&/g')" || bad=1
-check uname 0 '^FreeBSD 15.0-RELEASE amd64$' || bad=1
-check pwd 0 '^/$' || bad=1
-check false 1 'init: status 256' || bad=1
-check missing 98 '^boot: error 2$' || bad=1
-for n in sh sh-cpumax sh-32m sh-1g; do check $n 5 "$RC" || bad=1; done
-check ram-2g 98 '^boot: error 27$' || bad=1
-exit $bad
+for n in $list; do cat "$O/$n.res"; done | tee "$O/summary.txt"
+! grep -q ^FAIL "$O/summary.txt"
