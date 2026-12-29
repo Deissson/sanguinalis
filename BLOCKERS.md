@@ -40,6 +40,11 @@ The IR rewriting depends on the exact 0.0.25 output. `scripts/setup.sh` pins tha
 - IPv4 only: no IPv6, fragments, routing table or packet filter. One interface.
 - DHCP leases are not renewed.
 
+## Audio gaps
+
+- Tested on QEMU's HDA codecs only. For Realtek codecs the driver walks the codec's own graph, opens every wired analog output at 0 dB and switches on external amplifiers; codec-specific fix-ups that some boards need are not included.
+- Playback only: no microphone or line input, no HDMI/DisplayPort audio, no jack detection, no USB audio (isochronous transfers are not implemented in the xHCI driver).
+
 ## Storage gaps
 
 - USB devices behind a hub are not found (keyboards with a built-in hub included), 4Kn disks are refused, and only NVMe namespace 1 is used.

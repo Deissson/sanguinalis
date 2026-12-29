@@ -1,0 +1,6 @@
+rec 400 > /tmp/a &
+rec 400 > /tmp/b &
+tone 440 700 &
+tone 660 700
+wait
+cmp /tmp/a /tmp/b && echo same samples

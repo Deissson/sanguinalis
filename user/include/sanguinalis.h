@@ -82,6 +82,11 @@ int reboot(int);
 enum { EV_KEY = 1, EV_BUTTON, EV_REL, EV_ABS, EV_WHEEL }; /* key code: USB HID usage; x: 1 down, 0 up; EV_ABS: 0..32767 */
 struct input_event { uint8_t type, code; int16_t x, y; uint16_t ms; };
 
+/* audio: open /dev/audio0 to play (write) or record the mix (read), always 48 kHz stereo int16_t */
+struct audioctl { uint32_t rate, channels, bits, kind, volume, master, mute, to, waiting, delay, late, node; };
+#define AUDIOGET 0x40304101ul /* kind: 0 no sound card (silence), 1 Intel HDA; late: times the card ran dry */
+#define AUDIOSET 0x80304102ul /* sets volume and master (0..256), mute, and to: bit 0 the card, bit n + 1 node n */
+
 /* network: IPv4 only. The BSD calls and constants, with addresses passed as void * */
 typedef uint32_t socklen_t;
 struct in_addr { uint32_t s_addr; };

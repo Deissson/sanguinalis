@@ -1,0 +1,184 @@
+/// Audio: every open of /dev/audio0 is a node in a small graph. Nodes opened for writing are sources, nodes opened
+/// for reading are sinks beside the hardware one, and `to` says which sinks a source feeds. Everything is 48 kHz
+/// stereo, signed 16-bit. The hardware sink sets the pace; without a sound card a silent one runs off the clock.
+namespace kernel
+
+const NAUDIO: u64 = 8
+const RATE: u64 = 48000
+const ARING: u64 = 65536 // bytes in the hardware ring, 341 ms
+const AHEAD: u64 = 15360 // how far to mix ahead of the hardware, 80 ms
+const AFULL: u64 = 32768 // a source with this much waiting blocks
+
+@derive(Copy) @repr(C) struct Anode {
+    used: u64    // 1 open, 2 closed but still playing
+    mode: u64    // 1 source, 2 sink, 3 both
+    vol: u64     // 0..256
+    to: u64      // bit 0: hardware, bit n + 1: node n
+    out: Fifo    // samples to play
+    rec: Fifo    // samples recorded by a sink
+}
+
+@repr(C) struct Audio {
+    kind: u64    // 0 silent, 1 Intel HDA
+    on: u64      // the hardware is running
+    vol: u64     // master volume, 0..256
+    mute: u64
+    done: u64    // bytes played since the start
+    made: u64    // bytes mixed since the start
+    late: u64    // times the hardware caught up with the mixer
+    t0: u64      // silent sink: when it started
+    t1: u64      // `made` when the last node went away
+    pos: u64     // last hardware position in the ring
+    buf: [u64; 16]
+    n: [Anode; 8]
+}
+fn no_audio() -> Audio {
+    let f = Fifo { r: 0, w: 0, pg: [0; 16] }
+    Audio { kind: 0, on: 0, vol: 256, mute: 0, done: 0, made: 0, late: 0, t0: 0, t1: 0, pos: 0, buf: [0; 16], n: [Anode { used: 0, mode: 0, vol: 256, to: 0, out: f, rec: f }; 8] }
+}
+
+fn audio_open(mut k: Kernel, mut ram: [u8], fl: u64) -> u64 fails { Errno } {
+    for i in 0..NAUDIO {
+        if k.audio.n[i].used != 0 { continue }
+        let n = node_new(mut k, mut ram, NONE, NONE, b"", SND, i, 0)?
+        let fd = fd_open(mut k, n, fl)?
+        k.audio.n[i] = Anode { used: 1, mode: match fl & 3 { 0 => 2, 1 => 1, _ => 3 }, to: std.u64.MAX ^ 2 << i, ..no_audio().n[0] }
+        return fd
+    }
+    fail Errno { e: EBUSY }
+}
+
+fn fifo_free(mut k: Kernel, mut ram: [u8], f: Fifo) { for p in f.pg { if p != 0 { release(mut k.f, mut ram, p) } } }
+
+fn audio_free(mut k: Kernel, mut ram: [u8], i: u64) {
+    let a = k.audio.n[i]
+    fifo_free(mut k, mut ram, a.out)
+    fifo_free(mut k, mut ram, a.rec)
+    k.audio.n[i] = no_audio().n[0]
+}
+
+/// The last close: what was written still plays.
+fn audio_close(mut k: Kernel, mut ram: [u8], i: u64) {
+    if k.audio.n[i].out.r == k.audio.n[i].out.w { audio_free(mut k, mut ram, i) } else { k.audio.n[i].used = 2; k.audio.n[i].mode = 1 }
+}
+
+fn audio_io(mut k: Kernel, mut ram: [u8], i: u64, pa: u64, n: u64, out: bool) -> u64 fails { Errno } {
+    let a = k.audio.n[i]
+    let f = if out { a.out } else { a.rec }
+    let m = std.num.min(n, if out { AFULL - std.num.min(f.w - f.r, AFULL) } else { f.w - f.r })
+    if m == 0 { fail Errno { e: BLOCK } }
+    f = fifo_copy(mut k, mut ram, f, if out { f.w } else { f.r }, pa, m, out)?
+    if out { f.w = f.w + m; k.audio.n[i].out = f } else { f.r = f.r + m; k.audio.n[i].rec = f }
+    m
+}
+
+fn audio_ready(k: Kernel, i: u64) -> u64 {
+    let a = k.audio.n[i]
+    (if a.rec.r != a.rec.w { POLLIN } else { 0 }) | (if a.mode & 1 != 0 && a.out.w - a.out.r < AFULL { POLLOUT } else { 0 })
+}
+
+/// A sample as two's complement in u64, scaled by `vol`/256.
+fn scale(s: u64, vol: u64) -> u64 {
+    let v = if s & 0x8000 != 0 { s | 0xffff_ffff_ffff_0000 } else { s }
+    let p = v.wrapping_mul(vol)
+    p >> 8 | (if p >> 63 != 0 { 0xff00_0000_0000_0000 } else { 0 })
+}
+fn clip(v: u64) -> u64 {
+    if v >> 63 == 0 { std.num.min(v, 32767) } else if v < 0xffff_ffff_ffff_8000 { 0x8000 } else { v & 0xffff }
+}
+
+/// Mix `n` bytes (within one page of the ring, whole frames) for the hardware and every other sink.
+fn audio_mix(mut k: Kernel, mut ram: [u8], n: u64) {
+    let page = k.audio.buf[k.audio.made / PAGE % 16]
+    let hw = if k.audio.mute != 0 { 0 } else { k.audio.vol }
+    let rec: u64 = 0
+    for i in 0..NAUDIO { if k.audio.n[i].used == 1 && k.audio.n[i].mode & 2 != 0 { rec = rec | 2 << i } }
+    let at = k.audio.made % PAGE
+    let j: u64 = 0
+    while j < n {
+        let sum: [u64; 9] = [0; 9]
+        for i in 0..NAUDIO {
+            let r = k.audio.n[i].out.r + j
+            if k.audio.n[i].out.w < r + 2 { continue }
+            let v = scale(r16(ram, k.audio.n[i].out.pg[r / PAGE % 16] + r % PAGE), k.audio.n[i].vol)
+            let to = k.audio.n[i].to
+            if to & 1 != 0 { sum[0] = sum[0].wrapping_add(v) }
+            if to & rec != 0 { for q in 1..9u64 { if (to & rec) >> q & 1 != 0 { sum[q] = sum[q].wrapping_add(v) } } }
+        }
+        if page != 0 { wr(mut ram, page + at + j, clip(scale(clip(sum[0]), hw)), 2) }
+        if rec != 0 {
+            for q in 1..9u64 {
+                if rec >> q & 1 == 0 { continue }
+                let f = k.audio.n[q - 1].rec
+                if f.w - f.r + 2 > SBUF { continue } // nobody is reading: this recording has a gap
+                wr(mut ram, k.scratch, clip(sum[q]), 2)
+                let from = k.scratch
+                if (try fifo_copy(mut k, mut ram, f, f.w, from, 2, true)) is .Ok(g) {
+                    k.audio.n[q - 1].rec = g
+                    k.audio.n[q - 1].rec.w = f.w + 2
+                }
+            }
+        }
+        j = j + 2
+    }
+    k.audio.made = k.audio.made + n
+    for i in 0..NAUDIO {
+        let f = k.audio.n[i].out
+        k.audio.n[i].out.r = std.num.min(f.r + n, f.w)
+        if k.audio.n[i].used == 2 && k.audio.n[i].out.r == f.w { audio_free(mut k, mut ram, i) }
+    }
+}
+
+/// Every tick: see how far the hardware got and keep it supplied.
+fn audio_poll(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    let busy = false
+    for i in 0..NAUDIO { if k.audio.n[i].used != 0 { busy = true } }
+    if k.audio.on == 0 {
+        if !busy { return }
+        k.audio.on = 1
+        k.audio.done = 0
+        k.audio.made = 0
+        k.audio.pos = 0
+        k.audio.t0 = now(k)
+        while k.audio.made < AHEAD { audio_mix(mut k, mut ram, std.num.min(AHEAD - k.audio.made, PAGE)) }
+        if CONFIG_AUDIO_HDA && k.audio.kind == 1 { hda_run(k, mut ram, true) }
+        return
+    }
+    if CONFIG_AUDIO_HDA && k.audio.kind == 1 {
+        let p = hda_pos(k) % ARING
+        k.audio.done = k.audio.done + (p + ARING - k.audio.pos) % ARING
+        k.audio.pos = p
+    } else { k.audio.done = (now(k) - k.audio.t0) / 1_000_000 * (RATE * 4 / 1000) }
+    if k.audio.done > k.audio.made { // the ring wrapped into old samples
+        k.audio.late = k.audio.late + 1
+        k.audio.made = k.audio.done & 0xffff_ffff_ffff_fffc
+    }
+    while k.audio.made < k.audio.done + AHEAD {
+        audio_mix(mut k, mut ram, std.num.min(k.audio.done + AHEAD - k.audio.made, PAGE - k.audio.made % PAGE) & 0xffff_ffff_ffff_fffc)
+        if k.audio.made + 4 > k.audio.done + AHEAD { break }
+    }
+    if CONFIG_AUDIO_HDA { Hw.sync(mut ram) }
+    if busy { k.audio.t1 = k.audio.made } else if k.audio.done > k.audio.t1 + AHEAD { // everything was heard
+        k.audio.on = 0
+        if CONFIG_AUDIO_HDA && k.audio.kind == 1 { hda_run(k, mut ram, false) }
+    }
+}
+
+/// struct audioctl, all u32: rate, channels, bits, kind of sink, this node's volume, master volume, mute, `to` mask,
+/// bytes waiting in this node, bytes until they are heard, times the hardware ran dry, node number.
+/// Setting changes the two volumes, mute and `to`.
+fn audio_ctl(mut k: Kernel, mut ram: [u8], i: u64, va: u64, set: bool) fails { Errno } {
+    let s = k.scratch
+    if set {
+        ucopy(mut k.f, mut ram, k.procs[me(k)].root, va, s, 48, false)?
+        k.audio.n[i].vol = std.num.min(r32(ram, s + 16), 256)
+        k.audio.vol = std.num.min(r32(ram, s + 20), 256)
+        k.audio.mute = r32(ram, s + 24)
+        k.audio.n[i].to = r32(ram, s + 28)
+        return
+    }
+    let a = k.audio.n[i]
+    let v: [u64; 12] = [RATE, 2, 16, k.audio.kind, a.vol, k.audio.vol, k.audio.mute, a.to & M32, a.out.w - a.out.r, (a.out.w - a.out.r) + AHEAD, k.audio.late, i]
+    for j in 0..12u64 { wr(mut ram, s + j * 4, v[j], 4) }
+    give(mut k, mut ram, va, 48)?
+}

@@ -133,6 +133,7 @@ fn poll_devices(mut k: Kernel, mut ram: [u8]) needs { Hw } {
         tty_input(mut k, mut ram, 0, c.to_u8())
     }
     virtio_poll(mut k, mut ram)
+    if CONFIG_AUDIO { audio_poll(mut k, mut ram) }
     if CONFIG_NET { net_poll(mut k, mut ram) }
     if XHCI && k.xhc.at != 0 {
         xhci_events(mut k, mut ram)

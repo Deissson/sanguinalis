@@ -136,6 +136,54 @@ static int events(int c, char **v)
 	}
 	return 1;
 }
+static double sine(double x) /* x in turns */
+{
+	x -= (long)x;
+	x = (x > 0.75 ? x - 1 : x > 0.25 ? 0.5 - x : x) * 6.283185307179586;
+	double y = x * x;
+	return x * (1 - y / 6 * (1 - y / 20 * (1 - y / 42 * (1 - y / 72))));
+}
+static int tone(int c, char **v) /* tone [hertz [milliseconds [volume 0-256]]] */
+{
+	static int16_t b[960][2];
+	int hz = c > 1 ? atoi(v[1]) : 440, left = (c > 2 ? atoi(v[2]) : 500) * 48, fd = open("/dev/audio0", O_WRONLY);
+	struct audioctl a;
+	if (fd < 0 || ioctl(fd, AUDIOGET, &a) < 0)
+		return fail("/dev/audio0");
+	if (c > 3)
+		a.volume = atoi(v[3]), ioctl(fd, AUDIOSET, &a);
+	for (long t = 0; left > 0; left -= 960) {
+		int n = left < 960 ? left : 960;
+		for (int i = 0; i < n; i++, t++)
+			b[i][0] = b[i][1] = 16000 * sine((double)t * hz / 48000);
+		for (ssize_t o = 0, w; o < n * 4; o += w)
+			if ((w = write(fd, (char *)b + o, n * 4 - o)) < 0)
+				return fail("write");
+	}
+	do /* until it has been heard */
+		nanosleep_ns(20000000);
+	while (ioctl(fd, AUDIOGET, &a) == 0 && a.waiting);
+	nanosleep_ns(a.delay * 1000000ull / 192);
+	ioctl(fd, AUDIOGET, &a);
+	printf("tone: %d Hz on %s, late %u\n", hz, a.kind ? "hda" : "nothing", a.late);
+	return 0;
+}
+static int rec(int c, char **v) /* rec [milliseconds]: raw samples of everything being played, silence skipped */
+{
+	static int16_t b[4096];
+	int left = (c > 1 ? atoi(v[1]) : 1000) * 192, fd = open("/dev/audio0", O_RDONLY), on = 0;
+	ssize_t n;
+	if (fd < 0)
+		return fail("/dev/audio0");
+	while (left > 0 && (n = read(fd, b, left < (int)sizeof b ? left : sizeof b)) > 0) {
+		ssize_t i = 0;
+		while (!on && i < n / 2 && !b[i])
+			i++;
+		if (i < n / 2)
+			on = 1, left -= n - i * 2, write(1, b + i, n - i * 2);
+	}
+	return 0;
+}
 static int poweroff(int c, char **v) { return reboot(1) < 0 ? fail("poweroff") : 0; }
 static int rebootcmd(int c, char **v) { return reboot(0) < 0 ? fail("reboot") : 0; }
 static int cmp(int c, char **v)
@@ -163,7 +211,7 @@ static int falsecmd(int c, char **v) { return 1; }
 static const struct { const char *name; int (*fn)(int, char **); } tools[] = {
 	{ "echo", echo }, { "cat", cat }, { "ls", ls }, { "pwd", pwd }, { "uname", uname }, { "wc", wc }, { "kill", killcmd },
 	{ "mkdir", mkdircmd }, { "rm", rm }, { "mv", mv }, { "cp", cp }, { "sync", synccmd }, { "sleep", sleepcmd },
-	{ "true", truecmd }, { "false", falsecmd }, { "cmp", cmp }, { "events", events },
+	{ "true", truecmd }, { "false", falsecmd }, { "cmp", cmp }, { "events", events }, { "tone", tone }, { "rec", rec },
 	{ "poweroff", poweroff }, { "reboot", rebootcmd },
 };
 

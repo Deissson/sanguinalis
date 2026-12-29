@@ -1,0 +1,165 @@
+/// Intel High Definition Audio: controller start-up, codec commands through CORB/RIRB, one playback stream.
+namespace kernel
+
+@derive(Copy) @repr(C) struct Hda { at: u64, sd: u64, ring: u64, wp: u64, rp: u64, codec: u64, dac: u64 }
+fn no_hda() -> Hda { Hda { at: 0, sd: 0, ring: 0, wp: 0, rp: 0, codec: 0, dac: 0 } }
+
+const TAG: u64 = 1 // stream number shared by the stream descriptor and the converter
+
+/// One codec command: node, 12-bit verb and 8-bit payload (or 4-bit verb and 16-bit payload, as one 20-bit value).
+fn verb(mut k: Kernel, mut ram: [u8], node: u64, v: u64) -> u64 needs { Hw } fails { Errno } {
+    let h = k.hda
+    let wp = (h.wp + 1) % 256
+    wr(mut ram, h.ring + wp * 4, h.codec << 28 | node << 20 | v, 4)
+    Hw.sync(mut ram)
+    k.hda.wp = wp
+    Hw.mmio_w(h.at + 0x48, 2, wp)
+    let t = now(k)
+    while Hw.mmio_r(h.at + 0x58, 2) & 255 == h.rp { if late(k, t, 100 * MS) { fail Errno { e: EIO } } }
+    Hw.mmio_w(h.at + 0x5d, 1, 5) // acknowledge, or the controller stops after one answer
+    Hw.sync(mut ram)
+    k.hda.rp = (h.rp + 1) % 256
+    r32(ram, h.ring + 2048 + k.hda.rp * 8)
+}
+fn param(mut k: Kernel, mut ram: [u8], node: u64, p: u64) -> u64 needs { Hw } fails { Errno } { verb(mut k, mut ram, node, 0xf0000 | p)? }
+
+fn hda_open(mut k: Kernel, mut ram: [u8], d: Pci) needs { Hw } fails { Errno } {
+    pci_enable(mut k, mut ram, d)?
+    let at = mmio_map(mut k, mut ram, bar(d, 0), 0x4000, 0)?
+    let cap = Hw.mmio_r(at, 2)
+    k.hda = no_hda()
+    k.hda.at = at
+    k.hda.sd = at + 0x80 + (cap >> 8 & 15) * 32 // the first output stream
+    if cap >> 12 == 0 { fail Errno { e: ENODEV } }
+    Hw.mmio_w(at + 8, 4, 0)
+    wait_reg(k, at + 8, 1, 0, 100)?
+    delay(k, MS)
+    Hw.mmio_w(at + 8, 4, 1)
+    wait_reg(k, at + 8, 1, 1, 100)?
+    delay(k, 5 * MS) // codecs announce themselves
+    let codecs = Hw.mmio_r(at + 14, 2)
+    k.hda.ring = frame(mut k.f, mut ram)?
+    Hw.mmio_w(at + 0x4c, 1, 0)
+    Hw.mmio_w(at + 0x5c, 1, 0)
+    w64(at + 0x40, k.hda.ring)
+    w64(at + 0x50, k.hda.ring + 2048)
+    Hw.mmio_w(at + 0x4e, 1, 2) // 256 entries each
+    Hw.mmio_w(at + 0x5e, 1, 2)
+    Hw.mmio_w(at + 0x4a, 2, 0x8000)
+    try { let t = now(k); while Hw.mmio_r(at + 0x4a, 2) & 0x8000 == 0 { if late(k, t, 10 * MS) { fail Errno { e: EIO } } } } catch { _ => {} }
+    Hw.mmio_w(at + 0x4a, 2, 0)
+    Hw.mmio_w(at + 0x48, 2, 0)
+    Hw.mmio_w(at + 0x58, 2, 0x8000)
+    Hw.mmio_w(at + 0x5a, 2, 1)
+    Hw.mmio_w(at + 0x4c, 1, 2)
+    Hw.mmio_w(at + 0x5c, 1, 3)
+    for c in 0..15u64 {
+        if codecs >> c & 1 == 0 { continue }
+        k.hda.codec = c
+        let pins = codec_open(mut k, mut ram)?
+        if pins == 0 { continue }
+        for i in 0..16u64 { if k.audio.buf[i] == 0 { k.audio.buf[i] = frame(mut k.f, mut ram)? } }
+        k.audio.kind = 1
+        puts(b"audio: hda codec ")
+        num(param(mut k, mut ram, 0, 0)?, 16)
+        puts(b", ")
+        num(pins, 10)
+        puts(b" outputs\n")
+        return
+    }
+    release(mut k.f, mut ram, k.hda.ring)
+    fail Errno { e: ENODEV }
+}
+
+/// Route every connected analog output of the codec to one converter; returns how many there are.
+fn codec_open(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errno } {
+    let subs = param(mut k, mut ram, 0, 4)?
+    let pins: u64 = 0
+    for g in (subs >> 16 & 255)..(subs >> 16 & 255) + (subs & 255) {
+        if param(mut k, mut ram, g, 5)? & 0x7f != 1 { continue } // not an audio function group
+        let _ = verb(mut k, mut ram, g, 0x70500)? // power D0
+        delay(k, 10 * MS)
+        let w = param(mut k, mut ram, g, 4)?
+        for n in (w >> 16 & 255)..(w >> 16 & 255) + (w & 255) {
+            let cap = param(mut k, mut ram, n, 9)?
+            if cap >> 20 & 15 != 4 || cap >> 9 & 1 != 0 { continue } // analog pins only
+            let conf = verb(mut k, mut ram, n, 0xf1c00)?
+            let pcap = param(mut k, mut ram, n, 12)?
+            // line out, speaker or headphones, and something is wired to it
+            if conf >> 20 & 15 > 2 || conf >> 30 == 1 || pcap >> 4 & 1 == 0 { continue }
+            if !route(mut k, mut ram, g, n, 0)? { continue }
+            let _ = verb(mut k, mut ram, n, 0x70740 | (pcap >> 3 & 1) << 7)? // output on, headphone amplifier if any
+            if pcap >> 16 & 1 != 0 { let _ = verb(mut k, mut ram, n, 0x70c02)? } // external amplifier on
+            pins = pins + 1
+        }
+        if pins != 0 { return pins }
+    }
+    0
+}
+
+/// Find a path from widget `n` back to a converter, then open it: select, unmute, power up.
+fn route(mut k: Kernel, mut ram: [u8], g: u64, n: u64, depth: u64) -> bool needs { Hw } fails { Errno } {
+    let cap = param(mut k, mut ram, n, 9)?
+    let kind = cap >> 20 & 15
+    if kind == 0 {
+        if k.hda.dac != 0 && k.hda.dac != n { return false } // one converter feeds everything
+        k.hda.dac = n
+        let _ = verb(mut k, mut ram, n, 0x20011)? // 48 kHz, 16 bits, 2 channels
+        let _ = verb(mut k, mut ram, n, 0x70600 | TAG << 4)?
+    } else {
+        if depth == 5 || cap >> 8 & 1 == 0 || depth != 0 && kind != 2 && kind != 3 { return false }
+        let len = param(mut k, mut ram, n, 14)?
+        let wide = len >> 7 & 1 // 16-bit entries, else 8-bit
+        let prev: u64 = 0
+        let hit = NONE
+        let i: u64 = 0
+        let idx: u64 = 0 // ranges make the index run ahead of the entries
+        while i < len & 127 && hit == NONE {
+            let e = verb(mut k, mut ram, n, 0xf0200 | i)? >> (if wide != 0 { i % 2 * 16 } else { i % 4 * 8 }) & (if wide != 0 { 0xffff } else { 255 })
+            let top: u64 = if wide != 0 { 0x8000 } else { 128 }
+            let c = e & (top - 1)
+            let from = if e & top != 0 { prev + 1 } else { c }
+            for x in from..c + 1 { if hit == NONE { if route(mut k, mut ram, g, x, depth + 1)? { hit = idx }; idx = idx + 1 } }
+            prev = c
+            i = i + 1
+        }
+        if hit == NONE { return false }
+        if len & 127 > 1 && kind != 2 { let _ = verb(mut k, mut ram, n, 0x70100 | hit)? }
+        if cap >> 1 & 1 != 0 { let a = gain(mut k, mut ram, g, n, cap, 13)?; let _ = verb(mut k, mut ram, n, 0x37000 | hit << 8 | a)? }
+    }
+    let _ = verb(mut k, mut ram, n, 0x70500)?
+    if cap >> 2 & 1 != 0 { let a = gain(mut k, mut ram, g, n, cap, 18)?; let _ = verb(mut k, mut ram, n, 0x3b000 | a)? }
+    true
+}
+
+/// The amplifier step that means 0 dB. Widgets without their own description use the group's.
+fn gain(mut k: Kernel, mut ram: [u8], g: u64, n: u64, cap: u64, p: u64) -> u64 needs { Hw } fails { Errno } {
+    param(mut k, mut ram, if cap >> 3 & 1 != 0 { n } else { g }, p)? & 127
+}
+
+/// Start the stream at the beginning of the ring, or stop it.
+fn hda_run(k: Kernel, mut ram: [u8], on: bool) needs { Hw } {
+    let s = k.hda.sd
+    Hw.mmio_w(s, 1, 0)
+    let t = now(k)
+    while Hw.mmio_r(s, 1) & 2 != 0 { if late(k, t, 10 * MS) { break } }
+    if !on { return }
+    Hw.mmio_w(s, 1, 1) // stream reset
+    t = now(k)
+    while Hw.mmio_r(s, 1) & 1 == 0 { if late(k, t, 10 * MS) { break } }
+    Hw.mmio_w(s, 1, 0)
+    t = now(k)
+    while Hw.mmio_r(s, 1) & 1 != 0 { if late(k, t, 10 * MS) { break } }
+    let bdl = k.hda.ring + 1024
+    for i in 0..16u64 { wr(mut ram, bdl + i * 16, k.audio.buf[i], 8); wr(mut ram, bdl + i * 16 + 8, PAGE, 8) }
+    Hw.sync(mut ram)
+    w64(s + 24, bdl)
+    Hw.mmio_w(s + 8, 4, ARING)
+    Hw.mmio_w(s + 12, 2, 15)
+    Hw.mmio_w(s + 18, 2, 0x11)
+    Hw.mmio_w(s + 2, 1, TAG << 4)
+    Hw.mmio_w(s, 1, 2)
+}
+
+/// Bytes of the ring already played.
+fn hda_pos(k: Kernel) -> u64 needs { Hw } { Hw.mmio_r(k.hda.sd + 4, 4) }

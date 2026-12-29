@@ -60,6 +60,7 @@ more=
 extra() { case ${only:-$1} in "$1") more="$more $O/$1.sum"; shift; "$@" >"${more##* }" 2>&1 & ;; esac; }
 extra disk "$R/scripts/disk_test.sh"
 extra input python3 "$R/scripts/input_test.py"
+extra audio python3 "$R/scripts/audio_test.py"
 extra net python3 "$R/scripts/net_test.py"
 wait
 { for n in $list; do cat "$O/$n.res"; done; [ -z "$more" ] || cat $more; } | tee "$O/summary.txt"

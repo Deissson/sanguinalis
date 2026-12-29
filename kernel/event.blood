@@ -16,6 +16,7 @@ fn ready(k: Kernel, fi: u64) -> u64 {
         return (if nd.size != nd.cap { POLLIN } else { 0 }) | (if has_end(k.files, n, 1) { 0 } else { POLLHUP })
     }
     if CONFIG_NET && nd.kind == SOCK { return sock_ready(k, nd.base) }
+    if CONFIG_AUDIO && nd.kind == SND { return audio_ready(k, nd.base) }
     if nd.kind == CHR && nd.base == DEV_INPUT { return if k.input.r != k.input.w { POLLIN } else { 0 } }
     if nd.kind == CHR && nd.base >= DEV_PTM {
         let t = k.ttys[nd.base - DEV_PTM]

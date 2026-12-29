@@ -6,6 +6,7 @@ const CHR: u64 = 2
 const DIR: u64 = 4
 const REG: u64 = 8
 const SOCK: u64 = 12
+const SND: u64 = 13 // one open of /dev/audio0
 const NONE: u64 = 0xffff
 
 const DEV_NULL: u64 = 0
@@ -14,6 +15,7 @@ const DEV_RANDOM: u64 = 2
 const DEV_PTMX: u64 = 3
 const DEV_CTTY: u64 = 4
 const DEV_INPUT: u64 = 6
+const DEV_AUDIO: u64 = 8
 const DEV_TTY: u64 = 16 // + line: console, then pty slaves
 const DEV_PTM: u64 = 24 // + line: pty masters
 
@@ -158,7 +160,7 @@ fn mount(mut nodes: [Node], ram: [u8], img: u64) -> u64 fails { Errno } {
     let pts = mknode(mut nodes, dev, b"pts", DIR, 0, 0)?
     let first: u64 = 0
     for b in 0..DEV_PTM + NTTY {
-        let name: [u8] = match b { 0 => b"null", 1 => b"zero", 2 => b"random", 3 => b"ptmx", 4 => b"tty", 5 => b"urandom", 6 => b"input0", 16 => b"console", _ => b"" }
+        let name: [u8] = match b { 0 => b"null", 1 => b"zero", 2 => b"random", 3 => b"ptmx", 4 => b"tty", 5 => b"urandom", 6 => b"input0", 8 => b"audio0", 16 => b"console", _ => b"" }
         let n = if b > DEV_TTY && b < DEV_TTY + NTTY { mknode(mut nodes, pts, [(48 + b - DEV_TTY).to_u8()], CHR, b, 0)? }
             else { mknode(mut nodes, if name.len() == 0 { NONE } else { dev }, name, CHR, b, 0)? }
         if b == 0 { first = n }
@@ -228,6 +230,7 @@ fn node_io(mut k: Kernel, mut ram: [u8], fi: u64, pa: u64, n: u64, out: bool) ->
             k.nodes[i].cap = nd.cap + m
         }
     } else if CONFIG_NET && nd.kind == SOCK { return sock_io(mut k, mut ram, nd.base, pa, n, out)? }
+    else if CONFIG_AUDIO && nd.kind == SND { return audio_io(mut k, mut ram, nd.base, pa, n, out)? }
     else { fail Errno { e: EISDIR } }
     m
 }
@@ -246,6 +249,10 @@ fn file_close(mut k: Kernel, mut ram: [u8], fi: u64) needs { Hw } {
     if CONFIG_NET && k.files[fi].refs == 0 && k.nodes[i].kind == SOCK {
         k.nodes[i].kind = 0
         sock_close(mut k, mut ram, k.nodes[i].base)
+    }
+    if CONFIG_AUDIO && k.files[fi].refs == 0 && k.nodes[i].kind == SND {
+        k.nodes[i].kind = 0
+        audio_close(mut k, mut ram, k.nodes[i].base)
     }
     if COMPAT_FREEBSD && k.files[fi].refs == 0 && k.nodes[i].kind == KQ {
         release(mut k.f, mut ram, k.nodes[i].base)

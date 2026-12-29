@@ -148,6 +148,7 @@ fn open(mut k: Kernel, mut ram: [u8], at: u64, va: u64, fl: u64) -> u64 needs { 
     if kind == REG && fl & 0x400 != 0 { truncate(mut k, mut ram, n, 0)? }
     if kind == CHR {
         let b = k.nodes[n].base
+        if CONFIG_AUDIO && b == DEV_AUDIO { return audio_open(mut k, mut ram, fl)? }
         if b == DEV_PTMX { return pty_new(mut k, mut ram, fl)? }
         if b == DEV_CTTY { n = k.devs + DEV_TTY + k.procs[me(k)].ctty }
         if b > DEV_TTY && b < DEV_PTM {
@@ -294,12 +295,15 @@ fn ctl(mut k: Kernel, mut ram: [u8], fd: u64, op: u64, arg: u64) needs { Hw } fa
         k.files[fi].mode = k.files[fi].mode & 0xffff_fffb | (if uget(mut k, mut ram, arg, 0)? & 0xffff_ffff != 0 { 4 } else { 0 })
     } else if op == 0x20006601 { k.procs[me(k)].cloexec = k.procs[me(k)].cloexec | 1 << fd } // FIOCLEX
     else if CONFIG_NET && nd.kind == SOCK && (op == NETGET || op == NETSET) { net_conf(mut k, mut ram, arg, op == NETSET)? }
+    else if CONFIG_AUDIO && nd.kind == SND && (op == AUDIOGET || op == AUDIOSET) { audio_ctl(mut k, mut ram, nd.base, arg, op == AUDIOSET)? }
     else if nd.kind == CHR && nd.base >= DEV_TTY { tty_ctl(mut k, mut ram, nd.base % 8, op, arg, nd.base >= DEV_PTM)? }
     else { fail Errno { e: ENOTTY } }
 }
 
 const NETGET: u64 = 0x40184e01
 const NETSET: u64 = 0x80184e02
+const AUDIOGET: u64 = 0x40304101
+const AUDIOSET: u64 = 0x80304102
 
 /// munmap and mprotect.
 fn mchange(mut k: Kernel, mut ram: [u8], va: u64, len: u64, op: u64, prot: u64) fails { Errno } {
@@ -318,7 +322,7 @@ fn dup2(mut k: Kernel, mut ram: [u8], from: u64, to: u64) -> u64 needs { Hw } fa
 fn seek(mut k: Kernel, fd: u64, off: u64, whence: u64) -> u64 fails { Errno } {
     let fi = fd_file(k, fd)?
     let nd = k.nodes[k.files[fi].node]
-    if nd.kind == FIFO || nd.kind == SOCK { fail Errno { e: ESPIPE } }
+    if nd.kind == FIFO || nd.kind >= SOCK { fail Errno { e: ESPIPE } }
     let from = match whence { 0 => 0u64, 1 => k.files[fi].pos, 2 => nd.size, _ => fail Errno { e: EINVAL } }
     let pos = from.wrapping_add(off)
     if pos >= UMAX { fail Errno { e: EINVAL } }

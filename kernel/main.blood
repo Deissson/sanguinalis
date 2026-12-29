@@ -54,6 +54,7 @@ fn map_high(mut k: Kernel, mut ram: [u8], b: Boot) fails { Errno } {
 
 fn boot(mut k: Kernel, mut ram: [u8], info: u64, kstart: u64, kend: u64, kroot: u64) -> u64 needs { Hw } fails { Errno } {
     let b = boot_info(ram, info)?
+    k.audio.vol = 256 // everything else starts out as zero
     let top: u64 = 0
     for i in 0..b.n {
         b.end[i] = std.num.min(b.end[i], 512 << 30)
@@ -191,7 +192,7 @@ fn new_kernel() -> Kernel {
         x2apic: 0, lapic: 0, apicid: 0, irqs: 0, mmio: 0, acpi: no_acpi(), fb: Fb { pa: 0, w: 0, h: 0, pitch: 0 },
         npci: 0, pci: [Pci { bdf: 0, id: 0, class: 0, cfg: 0, msi: 0, msix: 0 }; 40],
         epoch: 0, fs: no_fs(), ndisk: 0, disks: [Disk { kind: 0, unit: 0, sectors: 0 }; 4], nvio: 0, vio: [no_vio(); 8], nvme: no_nvme(), xhc: no_xhc(), input: Input { r: 0, w: 0, ev: [0; 256] },
-        net: no_net(), vnet: [0; 32], rtl: no_rtl(),
+        net: no_net(), vnet: [0; 32], rtl: no_rtl(), audio: no_audio(), hda: no_hda(),
     }
 }
 
