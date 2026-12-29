@@ -49,7 +49,10 @@ def run(name):
             time.sleep(0.5)
             q("device_add", driver="usb-kbd", bus="x.0", id="again")
             time.sleep(1)
-        q.key("esc")
+        try:
+            q.key("esc")
+        except (OSError, ValueError):
+            pass  # the guest powers off on this key, sometimes before QEMU has answered; the log and status decide
         rc = p.wait()
     text = open(log).read().replace("\r", "").split("\n")
     want = KEYS + (["rel 0 5 -3", "rel 0 -120 100"] if kind == "rel" else ["abs 0 0 0", "abs 0 16384 8192", "abs 0 32767 32767"]) + BTN
