@@ -1,0 +1,9 @@
+cat /data/dir/note
+cmp /bin/stress /data/dir/prog && echo same bytes
+cmp /bin/stress /bin/sh || echo cmp works
+cp /bin/echo /data/echo && /data/echo ran from disk
+rm /data/dir/prog
+rm /data/dir || echo not empty
+rm /data/dir/note /data/dir && echo removed
+echo second >> /data/log
+reboot

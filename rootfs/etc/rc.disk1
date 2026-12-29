@@ -1,0 +1,10 @@
+mkdir /data/dir
+cp /bin/stress /data/dir/prog
+echo remember this > /data/note
+echo gone > /data/tmp
+rm /data/tmp
+mv /data/note /data/dir/note
+sync
+ls -l /data/dir
+echo wrote
+poweroff

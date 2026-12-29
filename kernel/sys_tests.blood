@@ -46,7 +46,7 @@ layer FakeHw(): Hw, Tap {
 const IMG: u64 = 0x10000
 const TEXT: u64 = 0x200000
 const DATA: u64 = 0x202000
-const RAMSZ: u64 = 0x280000
+const RAMSZ: u64 = 0x500000
 
 /// ELF with one R-X page at TEXT and one RW page (8 file bytes, 0x1800 in memory) at DATA.
 fn t_elf(mut ram: Vec<u8>, at: u64, brand: u64) {
@@ -137,7 +137,7 @@ test "native: boot, files, directories and errors" {
         t_up(mut k, mut ram)?
         assert k.tf[RIP] == TEXT + 0x100 && t_u64(mut k, mut ram, k.tf[RDI])? == 2 && k.procs[0].abi == NATIVE
         t_put(mut k, mut ram, DATA, b"/etc/motd\0")?
-        let fd = t_sys(mut k, mut ram, 3, [DATA, 2, 0, 0, 0, 0])?
+        let fd = t_sys(mut k, mut ram, 3, [DATA, 0, 0, 0, 0, 0])?
         assert t_sys(mut k, mut ram, 1, [fd, DATA + 64, 100, 0, 0, 0])? == 6
         assert t_u64(mut k, mut ram, DATA + 64)? == 0x0a6f6c6c6568
         assert t_sys(mut k, mut ram, 5, [fd, 0, 2, 0, 0, 0])? == 6
@@ -188,20 +188,24 @@ test "load_elf survives corrupted headers" (seed: u64) {
     let at = IMG + 0x1000
     let edge = [0u64, 1, 0xff, 0x7fff_ffff_ffff_ffff, std.u64.MAX, 0x7fff_ffff_e000, 0x1008]
     let loaded = 0u64
+    provide { FakeHw } {
+    let k = new_kernel()
+    k.nodes[1] = Node { kind: REG, base: at, size: 0x1008, flags: FIXED, ..k.nodes[1] }
     for _ in 0..2000u64 {
         t_elf(mut ram, at, NATIVE)
         for _ in 0..1 + t_pick(mut s, 4) {
             let v = if t_pick(mut s, 2) == 0 { edge[t_pick(mut s, 7)] } else { t_pick(mut s, 256) }
             wr(mut ram, at + 16 + t_pick(mut s, 160), v, 1 + t_pick(mut s, 8))
         }
-        let f = no_frames()
-        add_region(mut f, 0x20000, 0x80000)
-        init_refs(mut f, mut ram, RAMSZ)?
-        let root = frame(mut f, mut ram)?
-        if (try load_elf(mut f, mut ram, root, at, 0x1008, true, 0)) is .Ok(_) { loaded += 1 }
+        k.f = no_frames()
+        add_region(mut k.f, 0x20000, 0x80000)
+        init_refs(mut k.f, mut ram, RAMSZ)?
+        let root = frame(mut k.f, mut ram)?
+        if (try load_elf(mut k, mut ram, root, 1, 0)) is .Ok(_) { loaded += 1 }
+    }
     }
     assert loaded > 0 && loaded < 2000
 }
 
 // boot.S gives the Kernel value a fixed window; it must fit.
-test "kernel state fits its boot.S window" { assert std.mem.size_of<Kernel>() <= 0x28000 }
+test "kernel state fits its boot.S window" { assert std.mem.size_of<Kernel>() <= 0x50000 }

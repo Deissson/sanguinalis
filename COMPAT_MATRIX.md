@@ -11,9 +11,9 @@ Numbers and structures: `user/include/sanguinalis/syscall.h` and `sanguinalis.h`
 | # | Call | Status |
 |---|---|---|
 | 0–19 | exit read write open close seek stat readdir pipe dup2 fork exec wait map unmap protect chdir getcwd getpid kill | Implemented |
-| 20–23 | clock (ns since boot), sleep, poll, ctl (terminals, `FIONBIO`, `FIONREAD`) | Implemented |
-| 24–26 | mkdir, unlink, rename | ENOSYS |
-| 27, 28 | sync, power | ENOSYS |
+| 20–23 | clock (0: ns since boot, 1: Unix time in ns), sleep, poll, ctl (terminals, `FIONBIO`, `FIONREAD`) | Implemented |
+| 24–26 | mkdir, unlink (files and empty directories), rename | Implemented |
+| 27, 28 | sync, power (1 off, 0 reset) | Implemented |
 | 29, 38 | info, setpgid | Implemented |
 | 30–37 | sockets | ENOSYS |
 
@@ -31,6 +31,11 @@ There are no native signal handlers: a signal ends the process or is ignored.
 | 120, 121 | readv, writev | Implemented | |
 | 5, 499 | open, openat | Partial | create, append, truncate, exclusive, directory, cloexec; modes are ignored |
 | 6 | close | Implemented | |
+| 10, 137, 503 | unlink, rmdir, unlinkat | Implemented | no permission checks |
+| 128, 501 | rename, renameat | Implemented | within one file system |
+| 136, 496 | mkdir, mkdirat | Implemented | modes are ignored |
+| 36, 95, 550 | sync, fsync, fdatasync | Implemented | each writes everything back |
+| 479, 480 | truncate, ftruncate | Implemented | up to 1 GiB |
 | 7 | wait4 | Partial | pid, group or any child, `WNOHANG`; `rusage` is not written |
 | 12, 13 | chdir, fchdir | Implemented | |
 | 17 | break | Implemented | |
@@ -64,14 +69,14 @@ There are no native signal handlers: a signal ends the process or is ignored.
 | 165 | sysarch | Partial | AMD64_SET_FSBASE, AMD64_SET_TLSBASE |
 | 191, 192, 513 | pathconf, fpathconf, lpathconf | Stub | EINVAL |
 | 202 | __sysctl | Partial | ostype, osrelease, version, hostname, osreldate, machine, machine_arch, ncpu, pagesize |
-| 232 | clock_gettime | Partial | every clock returns time since boot (calibrated TSC); `ls -l` dates are 1970 |
+| 232 | clock_gettime | Partial | calibrated TSC; real-time clocks add the date from UEFI, if there is one |
 | 326 | __getcwd | Implemented | |
 | 340, 341 | sigprocmask, sigsuspend | Implemented | signals 1–32 |
 | 416, 417 | sigaction, sigreturn | Partial | signals 1–32, `SA_SIGINFO` frames, EINTR or `SA_RESTART` |
-| 477 | mmap | Partial | anonymous (private or shared), guard, fixed, private file with copy-on-write; address hints are ignored, writable shared *file* mappings are ENOTSUP |
+| 477 | mmap | Partial | anonymous (private or shared), guard, fixed, private file with copy-on-write, shared file; address hints are ignored |
 | 478 | lseek | Implemented | SET, CUR, END |
 | 542 | pipe2 | Partial | `O_CLOEXEC` |
-| 551, 552 | fstat, fstatat | Partial | type, size, inode, link count; owners 0, times 0 |
+| 551, 552 | fstat, fstatat | Partial | type, size, inode, modification time; owners 0, one link, mode always 755 |
 | 554 | getdirentries | Implemented | |
 | 563 | getrandom | Stub | xorshift seeded from the TSC. **Not cryptographic** |
 | 569 | copy_file_range | Stub | EINVAL: callers fall back to read/write |
@@ -96,14 +101,15 @@ ENOSYS seen while running the programs below (none stopped them): 97 socket, 133
 
 | Feature | Status |
 |---|---|
-| ramfs from the boot image, create/append/truncate in RAM | Implemented |
+| boot image, read-only; other files and directories in RAM | Implemented |
+| ext2 at `/data` (see DECISIONS 34) on virtio-blk, NVMe or USB storage | Implemented |
 | Terminals: line editing, echo, `^C`/`^\`/`^D`, raw mode; `/dev/tty`, `/dev/ptmx`, `/dev/pts/1`–`4` | Implemented |
 | `/dev/console`, `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` (not cryptographic) | Implemented |
-| unlink, mkdir, rename, links, permissions, times | ENOSYS or ignored |
+| links, permissions, owners, setting times | ENOSYS or ignored |
 
 ## Limits
 
-One CPU, 250 Hz preemption. RAM up to 512 GiB (tested to 16 GiB). 32 processes, 32 descriptors each, 128 open files, 256 file nodes, 57-byte names, 1 MiB stacks. `stdout` and `stderr` both go to the serial console.
+One CPU, 250 Hz preemption. RAM up to 512 GiB (tested to 16 GiB). 32 processes, 32 descriptors each, 128 open files, 1024 file nodes in memory, 57-byte names, 1 MiB stacks. `stdout` and `stderr` both go to the serial console.
 
 ## Programs run by `scripts/smoke.sh`
 

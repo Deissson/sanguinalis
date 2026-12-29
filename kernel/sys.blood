@@ -51,23 +51,81 @@ fn given(mut k: Kernel, mut ram: [u8], va: u64, v: u64, n: u64) fails { Errno } 
     give(mut k, mut ram, va, n)?
 }
 
+/// walk() for the path of `n` bytes at physical `p`, reading disk directories as it meets them.
+fn lookup(mut k: Kernel, mut ram: [u8], from: u64, p: u64, n: u64) -> Walk needs { Hw } fails { Errno } {
+    while true {
+        let r = try { walk(k.nodes, from, ram[p..p + n])? } catch { Errno { e } => {
+            if e < UNREAD { fail Errno { e } }
+            load_dir(mut k, mut ram, e - UNREAD)?
+            continue
+        } }
+        return r
+    }
+    fail Errno { e: ENOENT }
+}
+
 /// Like FreeBSD's own compat ABIs: for its programs an existing /compat/freebsd/<path> shadows <path>.
-fn fbsd_walk(k: Kernel, ram: [u8], from: u64, p: u64, n: u64) -> Walk fails { Errno } {
+fn fbsd_walk(mut k: Kernel, mut ram: [u8], from: u64, p: u64, n: u64) -> Walk needs { Hw } fails { Errno } {
     if n > 1 && ram[p] == 47 && (try walk(k.nodes, 0, b"/compat/freebsd")) is .Ok(c) {
         if c.node != NONE && (try walk(k.nodes, c.node, ram[p + 1..p + n])) is .Ok(w) {
             if w.node != NONE { return Walk { at: w.at + 1, ..w } }
         }
     }
-    walk(k.nodes, from, ram[p..p + n])?
+    lookup(mut k, mut ram, from, p, n)?
 }
 
-/// Resolve user path `va` relative to directory descriptor `at` (AT_FDCWD = -100).
-fn path(mut k: Kernel, mut ram: [u8], at: u64, va: u64) -> Walk fails { Errno } {
+/// Resolve user path `va` relative to directory descriptor `at` (AT_FDCWD = -100). The text stays at PATH.
+fn path(mut k: Kernel, mut ram: [u8], at: u64, va: u64) -> Walk needs { Hw } fails { Errno } {
     let p = k.scratch + PATH
     let n = ustr(mut k.f, mut ram, k.procs[me(k)].root, va, p, PAGE - PATH)?
     let from = if at.to_i32() == -100 || ram[p] == 47 { k.procs[me(k)].cwd } else { k.files[fd_file(k, at)?].node }
-    if COMPAT_FREEBSD && k.procs[me(k)].abi == FREEBSD { return fbsd_walk(k, ram, from, p, n)? }
-    walk(k.nodes, from, ram[p..p + n])?
+    if COMPAT_FREEBSD && k.procs[me(k)].abi == FREEBSD { return fbsd_walk(mut k, mut ram, from, p, n)? }
+    lookup(mut k, mut ram, from, p, n)?
+}
+
+/// The last component of the path `w` was resolved from.
+fn leaf(k: Kernel, ram: [u8], w: Walk) -> [u8; 64] fails { Errno } {
+    let name: [u8; 64] = [0; 64]
+    if w.len == 0 { fail Errno { e: 17 } }
+    if w.len > 57 { fail Errno { e: ENAMETOOLONG } }
+    for j in 0..w.len { name[j] = ram[k.scratch + PATH + w.at + j] }
+    name
+}
+
+fn mkdir(mut k: Kernel, mut ram: [u8], at: u64, va: u64) needs { Hw } fails { Errno } {
+    let w = path(mut k, mut ram, at, va)?
+    if w.node != NONE { fail Errno { e: 17 } }
+    let name = leaf(k, ram, w)?
+    let _ = create(mut k, mut ram, w.dir, name[0..w.len], DIR)?
+}
+
+/// `dir` 0 refuses directories, 1 refuses anything else, 2 takes both.
+fn unlink(mut k: Kernel, mut ram: [u8], at: u64, va: u64, dir: u64) needs { Hw } fails { Errno } {
+    let n = found(path(mut k, mut ram, at, va)?)?
+    let is = k.nodes[n].kind == DIR
+    if dir == 0 && is { fail Errno { e: 1 } }
+    if dir == 1 && !is { fail Errno { e: ENOTDIR } }
+    remove(mut k, mut ram, n)?
+}
+
+fn rename(mut k: Kernel, mut ram: [u8], at1: u64, from: u64, at2: u64, to: u64) needs { Hw } fails { Errno } {
+    let n = found(path(mut k, mut ram, at1, from)?)?
+    k.fs.pin = n
+    let r = try { (0u64, path(mut k, mut ram, at2, to)?) } catch { Errno { e } => (e, Walk { node: 0, dir: 0, at: 0, len: 0 }) }
+    k.fs.pin = NONE
+    if r.0 != 0 { fail Errno { e: r.0 } }
+    let w = r.1
+    let name = leaf(k, ram, w)?
+    move_node(mut k, mut ram, n, w.dir, w.node, name[0..w.len])?
+}
+
+/// Write everything back, then switch off (1) or reset (0).
+fn power(mut k: Kernel, mut ram: [u8], how: u64) needs { Hw } fails { Errno } {
+    if how > 1 { fail Errno { e: EINVAL } }
+    fs_sync(mut k, mut ram)?
+    puts(if how == 1 { b"power off\n" } else { b"rebooting\n" })
+    if how == 0 { reboot(k.acpi) } else { power_off(k.acpi) }
+    fail Errno { e: EIO }
 }
 
 fn found(w: Walk) -> u64 fails { Errno } {
@@ -75,18 +133,19 @@ fn found(w: Walk) -> u64 fails { Errno } {
     w.node
 }
 
-fn open(mut k: Kernel, mut ram: [u8], at: u64, va: u64, fl: u64) -> u64 fails { Errno } {
+fn open(mut k: Kernel, mut ram: [u8], at: u64, va: u64, fl: u64) -> u64 needs { Hw } fails { Errno } {
     let w = path(mut k, mut ram, at, va)?
     let n = w.node
     if n == NONE {
         if fl & 0x200 == 0 { fail Errno { e: ENOENT } }
-        let p = k.scratch + PATH + w.at
-        n = mknode(mut k.nodes, w.dir, ram[p..p + w.len], REG, 0, 0)?
+        let name = leaf(k, ram, w)?
+        n = create(mut k, mut ram, w.dir, name[0..w.len], REG)?
     } else if fl & 0xa00 == 0xa00 { fail Errno { e: 17 } }
     let kind = k.nodes[n].kind
     if kind == DIR && fl & 3 != 0 { fail Errno { e: EISDIR } }
     if kind != DIR && fl & 0x20000 != 0 { fail Errno { e: ENOTDIR } }
-    if kind == REG && fl & 0x400 != 0 { k.nodes[n].size = 0 }
+    if k.nodes[n].flags & FIXED != 0 && fl & 3 != 0 { fail Errno { e: EROFS } }
+    if kind == REG && fl & 0x400 != 0 { truncate(mut k, mut ram, n, 0)? }
     if kind == CHR {
         let b = k.nodes[n].base
         if b == DEV_PTMX { return pty_new(mut k, mut ram, fl)? }
@@ -135,7 +194,7 @@ fn wait4(mut k: Kernel, mut ram: [u8], pid: u64, status: u64, opts: u64) -> u64 
     fail Errno { e }
 }
 
-fn mmap(mut k: Kernel, mut ram: [u8], a: [u64; 6]) -> u64 fails { Errno } {
+fn mmap(mut k: Kernel, mut ram: [u8], a: [u64; 6]) -> u64 needs { Hw } fails { Errno } {
     let c = me(k)
     let root = k.procs[c].root
     let fl = a[3]
@@ -159,11 +218,13 @@ fn mmap(mut k: Kernel, mut ram: [u8], a: [u64; 6]) -> u64 fails { Errno } {
             }
         }
     } else {
-        let nd = k.nodes[k.files[fd_file(k, a[4])?].node]
+        let fi = fd_file(k, a[4])?
+        let n = k.files[fi].node
+        let nd = k.nodes[n]
         if nd.kind != REG || a[5] & 4095 != 0 || va & 4095 != 0 { fail Errno { e: EINVAL } }
-        if fl & 1 != 0 && bits & W != 0 { fail Errno { e: ENOTSUP } } // writable MAP_SHARED
+        if fl & 1 != 0 && bits & W != 0 && k.files[fi].mode & 3 != 2 { fail Errno { e: EACCES } }
         let off = std.num.min(a[5], nd.size)
-        map_file(mut k.f, mut ram, root, va, len, nd.base + off, std.num.min(len, nd.size - off), bits, nd.cap == 0)?
+        map_node(mut k, mut ram, root, va, len, n, off, std.num.min(len, nd.size - off), bits, fl & 1 != 0)?
     }
     va
 }
@@ -186,7 +247,6 @@ fn getcwd(mut k: Kernel, mut ram: [u8], va: u64, size: u64) fails { Errno } {
     if end - at > size { fail Errno { e: ERANGE } }
     ucopy(mut k.f, mut ram, k.procs[me(k)].root, va, at, end - at, true)?
 }
-
 
 fn chdir(mut k: Kernel, n: u64) fails { Errno } {
     if k.nodes[n].kind != DIR { fail Errno { e: ENOTDIR } }
@@ -265,7 +325,7 @@ fn seek(mut k: Kernel, fd: u64, off: u64, whence: u64) -> u64 fails { Errno } {
 /// Both descriptors as a pair of u32 at user `va`; `fl` may hold O_CLOEXEC.
 fn pipe(mut k: Kernel, mut ram: [u8], va: u64, fl: u64) fails { Errno } {
     let pg = frame(mut k.f, mut ram)?
-    let n = mknode(mut k.nodes, NONE, b"", FIFO, pg, 0)?
+    let n = node_new(mut k, mut ram, NONE, NONE, b"", FIFO, pg, 0)?
     let r = fd_open(mut k, n, fl & 0x100000)?
     let w = fd_open(mut k, n, fl & 0x100000 | 1)?
     given(mut k, mut ram, va, r | w << 32, 8)?
@@ -278,10 +338,11 @@ fn next_child(nodes: [Node], dir: u64, from: u64) -> u64 {
 }
 
 /// Fill user memory with directory records from either ABI's `record` layout; returns the bytes written.
-fn readdir(mut k: Kernel, mut ram: [u8], fd: u64, va: u64, n: u64) -> u64 fails { Errno } {
+fn readdir(mut k: Kernel, mut ram: [u8], fd: u64, va: u64, n: u64) -> u64 needs { Hw } fails { Errno } {
     let fi = fd_file(k, fd)?
     let dir = k.files[fi].node
     if k.nodes[dir].kind != DIR { fail Errno { e: EINVAL } }
+    load_dir(mut k, mut ram, dir)?
     if va >= UMAX { fail Errno { e: EFAULT } }
     let done: u64 = 0
     let at = k.files[fi].pos

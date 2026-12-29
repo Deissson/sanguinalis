@@ -34,6 +34,9 @@ fn now(k: Kernel) -> u64 needs { Hw } {
     t / k.mhz * 1000 + t % k.mhz * 1000 / k.mhz
 }
 
+/// Unix time in seconds, or seconds since boot when the loader gave no date.
+fn wall(k: Kernel) -> u64 needs { Hw } { k.epoch + now(k) / 1_000_000_000 }
+
 /// Has the current call's timeout passed? The deadline is set on the first try and survives restarts.
 /// `ns == u64.MAX` never expires.
 fn expired(mut k: Kernel, ns: u64) -> bool needs { Hw } {

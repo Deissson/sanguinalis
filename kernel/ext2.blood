@@ -1,0 +1,363 @@
+/// ext2, revision 1, 4 KiB blocks, read and write. No journal: fs_sync orders the writes and brackets them with
+/// the superblock's clean flag. All metadata is edited in place in the block cache.
+namespace kernel
+
+@derive(Copy) @repr(C) struct Fs {
+    on: u64
+    disk: u64
+    start: u64   // first 512-byte sector
+    blocks: u64
+    bpg: u64     // blocks and inodes per group
+    ipg: u64
+    isize: u64
+    groups: u64
+    tree: u64    // metadata cache
+    hint: u64    // where the last block was found
+    dirty: u64   // modifications since the last sync
+    next: u64    // time of the next periodic sync
+    pin: u64     // node that must stay in the table (rename)
+}
+fn no_fs() -> Fs { Fs { on: 0, disk: 0, start: 0, blocks: 0, bpg: 0, ipg: 0, isize: 0, groups: 0, tree: 0, hint: 0, dirty: 0, next: 0, pin: NONE } }
+
+fn block_io(mut k: Kernel, mut ram: [u8], b: u64, pa: u64, write: bool) needs { Hw } fails { Errno } {
+    if b >= k.fs.blocks { fail Errno { e: EIO } }
+    disk_io(mut k, mut ram, k.fs.disk, k.fs.start + b * 8, pa, write)?
+}
+
+/// Cached metadata block `b`.
+fn meta(mut k: Kernel, mut ram: [u8], b: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
+    if b >= k.fs.blocks { fail Errno { e: EIO } }
+    let at = pte_at(mut k.f, mut ram, k.fs.tree, b * PAGE, 30, true)?
+    let e = r64(ram, at)
+    if e == 0 {
+        e = frame(mut k.f, mut ram)? | P | OWN
+        try { block_io(mut k, mut ram, b, e & ADDR, false)? }
+        catch { Errno { e: err } => { release(mut k.f, mut ram, e & ADDR); fail Errno { e: err } } }
+    }
+    if write { e = e | MOD; k.fs.dirty = k.fs.dirty + 1 }
+    wr(mut ram, at, e, 8)
+    e & ADDR
+}
+
+/// Mount the file system at sector `start` of disk `d` if it is one we may write.
+fn ext2_mount(mut k: Kernel, mut ram: [u8], d: u64, start: u64) needs { Hw } fails { Errno } {
+    if k.fs.tree == 0 { k.fs.tree = frame(mut k.f, mut ram)? }
+    k.fs.disk = d
+    k.fs.start = start
+    k.fs.blocks = 1
+    let sb = meta(mut k, mut ram, 0, false)? + 1024
+    // magic, revision 1, 4 KiB blocks, no journal or hashed directories, no incompatible feature but file types,
+    // no read-only one but sparse superblocks and large files
+    if r16(ram, sb + 56) != 0xef53 || r32(ram, sb + 76) != 1 || r32(ram, sb + 24) != 2 ||
+        r32(ram, sb + 92) & 0x24 != 0 || r32(ram, sb + 96) & 0xffff_fffd != 0 || r32(ram, sb + 100) & 0xffff_fffc != 0 { fail Errno { e: EINVAL } }
+    k.fs.bpg = r32(ram, sb + 32)
+    k.fs.ipg = r32(ram, sb + 40)
+    k.fs.isize = r16(ram, sb + 88)
+    if k.fs.bpg == 0 || k.fs.bpg > 32768 || k.fs.ipg == 0 || k.fs.ipg > 32768 || k.fs.isize < 128 || k.fs.isize > 1024 { fail Errno { e: EINVAL } }
+    k.fs.blocks = r32(ram, sb + 4)
+    k.fs.groups = (k.fs.blocks + k.fs.bpg - 1) / k.fs.bpg
+    if k.fs.blocks > 1 << 27 { fail Errno { e: EFBIG } } // the cache tree spans 512 GiB
+    k.fs.on = 1
+    // without a clock, continue from the last write: small times would look like orphan-list links to fsck
+    if k.epoch == 0 { k.epoch = std.num.max(r32(ram, sb + 48), 1 << 30) }
+}
+
+fn fs_state(mut k: Kernel, mut ram: [u8], clean: u64) needs { Hw } fails { Errno } {
+    let sb = meta(mut k, mut ram, 0, false)?
+    wr(mut ram, sb + 1024 + 58, clean, 2)
+    wr(mut ram, sb + 1024 + 48, wall(k), 4)
+    block_io(mut k, mut ram, 0, sb, true)?
+}
+
+fn group(mut k: Kernel, mut ram: [u8], g: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
+    meta(mut k, mut ram, 1 + g / 128, write)? + g % 128 * 32
+}
+
+fn inode(mut k: Kernel, mut ram: [u8], ino: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
+    if ino == 0 || ino > k.fs.groups * k.fs.ipg { fail Errno { e: EIO } }
+    let g = group(mut k, mut ram, (ino - 1) / k.fs.ipg, false)?
+    let at = (ino - 1) % k.fs.ipg * k.fs.isize
+    meta(mut k, mut ram, r32(ram, g + 8) + at / PAGE, write)? + at % PAGE
+}
+
+fn add16(mut ram: [u8], at: u64, d: u64) { let v = r16(ram, at).wrapping_add(d); wr(mut ram, at, v, 2) }
+fn add32(mut ram: [u8], at: u64, d: u64) { let v = r32(ram, at).wrapping_add(d); wr(mut ram, at, v, 4) }
+const MINUS1: u64 = 0xffff_ffff_ffff_ffff
+
+/// Claim a free bit from the bitmap in block `b` with `n` valid bits, at or after `from`; NONE32 if there is none.
+fn take_bit(mut k: Kernel, mut ram: [u8], b: u64, n: u64, from: u64) -> u64 needs { Hw } fails { Errno } {
+    let m = meta(mut k, mut ram, b, true)?
+    let i = from
+    while i < n {
+        let v = ram[m + i / 8].to_u64()
+        if v == 255 { i = (i | 7) + 1; continue }
+        if v >> (i % 8) & 1 == 0 { ram[m + i / 8] = (v | 1 << (i % 8)).to_u8(); return i }
+        i = i + 1
+    }
+    NONE32
+}
+const NONE32: u64 = 0xffff_ffff
+
+fn alloc_block(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errno } {
+    let g0 = k.fs.hint / k.fs.bpg
+    for j in 0..k.fs.groups + 1 { // the first group is visited twice: after the hint, then before it
+        let g = (g0 + j) % k.fs.groups
+        let d = group(mut k, mut ram, g, true)?
+        if r16(ram, d + 12) == 0 { continue }
+        let n = std.num.min(k.fs.bpg, k.fs.blocks - g * k.fs.bpg)
+        let i = take_bit(mut k, mut ram, r32(ram, d), n, if j == 0 { k.fs.hint % k.fs.bpg } else { 0 })?
+        if i == NONE32 { continue }
+        add16(mut ram, d + 12, MINUS1)
+        let sb = meta(mut k, mut ram, 0, true)?
+        add32(mut ram, sb + 1024 + 12, MINUS1)
+        k.fs.hint = g * k.fs.bpg + i
+        return k.fs.hint
+    }
+    fail Errno { e: ENOSPC }
+}
+
+fn free_block(mut k: Kernel, mut ram: [u8], b: u64) needs { Hw } fails { Errno } {
+    if b == 0 || b >= k.fs.blocks { fail Errno { e: EIO } }
+    let d = group(mut k, mut ram, b / k.fs.bpg, true)?
+    let m = meta(mut k, mut ram, r32(ram, d), true)? + b % k.fs.bpg / 8
+    let v = ram[m].to_u64()
+    if v >> (b % 8) & 1 == 0 { return }
+    ram[m] = (v ^ 1 << (b % 8)).to_u8()
+    add16(mut ram, d + 12, 1)
+    let sb = meta(mut k, mut ram, 0, true)?
+    add32(mut ram, sb + 1024 + 12, 1)
+    // forget a cached copy, or a later sync would write it over the block's next use
+    let at = pte_at(mut k.f, mut ram, k.fs.tree, b * PAGE, 30, false)?
+    if at >= PAGE && r64(ram, at) != 0 { release(mut k.f, mut ram, r64(ram, at) & ADDR); wr(mut ram, at, 0, 8) }
+}
+
+/// Follow the block pointer at physical `slot`, allocating (and zeroing, if it is a pointer block) when missing.
+fn follow(mut k: Kernel, mut ram: [u8], ino: u64, slot: u64, make: bool, table: bool) -> u64 needs { Hw } fails { Errno } {
+    let b = r32(ram, slot)
+    if b != 0 || !make { return b }
+    b = alloc_block(mut k, mut ram)?
+    if table { let pa = meta(mut k, mut ram, b, true)?; std.slice.fill(mut ram[pa..pa + PAGE], 0u8) }
+    wr(mut ram, slot, b, 4)
+    let node = inode(mut k, mut ram, ino, true)?
+    add32(mut ram, node + 28, 8)
+    b
+}
+
+/// Disk block behind block `n` of inode `ino`; 0 for a hole.
+fn bmap(mut k: Kernel, mut ram: [u8], ino: u64, n: u64, make: bool) -> u64 needs { Hw } fails { Errno } {
+    let slots = inode(mut k, mut ram, ino, make)? + 40
+    if n < 12 { return follow(mut k, mut ram, ino, slots + n * 4, make, false)? }
+    let i = n - 12
+    let b: u64 = 0
+    if i < 1024 { b = follow(mut k, mut ram, ino, slots + 48, make, true)? }
+    else {
+        i = i - 1024
+        if i >= 1 << 20 { fail Errno { e: EFBIG } }
+        b = follow(mut k, mut ram, ino, slots + 52, make, true)?
+        if b == 0 { return 0 }
+        let t = meta(mut k, mut ram, b, make)?
+        b = follow(mut k, mut ram, ino, t + (i >> 10) * 4, make, true)?
+        i = i & 1023
+    }
+    if b == 0 { return 0 }
+    let t = meta(mut k, mut ram, b, make)?
+    follow(mut k, mut ram, ino, t + i * 4, make, false)?
+}
+
+/// Free the blocks under pointer `b` (`depth` levels of pointer blocks) from leaf `skip` on; returns how many.
+/// `b` itself goes too when `skip` is 0.
+fn cut(mut k: Kernel, mut ram: [u8], b: u64, depth: u64, skip: u64) -> u64 needs { Hw } fails { Errno } {
+    let n: u64 = 0
+    if depth > 0 {
+        let unit: u64 = 1 << ((depth - 1) * 10)
+        for j in skip / unit..1024 {
+            let at = meta(mut k, mut ram, b, true)? + j * 4
+            let c = r32(ram, at)
+            if c == 0 { continue }
+            let s = if j == skip / unit { skip % unit } else { 0 }
+            n = n + cut(mut k, mut ram, c, depth - 1, s)?
+            if s == 0 { wr(mut ram, at, 0, 4) }
+        }
+    }
+    if skip != 0 { return n }
+    free_block(mut k, mut ram, b)?
+    n + 1
+}
+
+/// Free every block of `ino` from block index `from` on.
+fn cut_blocks(mut k: Kernel, mut ram: [u8], ino: u64, from: u64) needs { Hw } fails { Errno } {
+    let i = inode(mut k, mut ram, ino, true)?
+    let first: u64 = 0
+    for s in 0..14u64 {
+        let depth = s.saturating_sub(11)
+        let count: u64 = 1 << (depth * 10)
+        let b = r32(ram, i + 40 + s * 4)
+        if b != 0 && first + count > from {
+            let skip = from.saturating_sub(first)
+            let n = cut(mut k, mut ram, b, depth, skip)?
+            if skip == 0 { wr(mut ram, i + 40 + s * 4, 0, 4) }
+            add32(mut ram, i + 28, 0u64.wrapping_sub(n * 8))
+        }
+        first = first + count
+    }
+}
+
+/// A fresh inode with the given mode; directories count in their group.
+fn alloc_inode(mut k: Kernel, mut ram: [u8], mode: u64) -> u64 needs { Hw } fails { Errno } {
+    for g in 0..k.fs.groups {
+        let d = group(mut k, mut ram, g, true)?
+        if r16(ram, d + 14) == 0 { continue }
+        let i = take_bit(mut k, mut ram, r32(ram, d + 4), k.fs.ipg, if g == 0 { 10 } else { 0 })?
+        if i == NONE32 { continue }
+        add16(mut ram, d + 14, MINUS1)
+        if mode >> 12 == DIR { add16(mut ram, d + 16, 1) }
+        let sb = meta(mut k, mut ram, 0, true)?
+        add32(mut ram, sb + 1024 + 16, MINUS1)
+        let ino = g * k.fs.ipg + i + 1
+        let at = inode(mut k, mut ram, ino, true)?
+        std.slice.fill(mut ram[at..at + k.fs.isize], 0u8)
+        wr(mut ram, at, mode, 2)
+        for t in 0..3u64 { wr(mut ram, at + 8 + t * 4, wall(k), 4) }
+        wr(mut ram, at + 26, if mode >> 12 == DIR { 2 } else { 1 }, 2)
+        return ino
+    }
+    fail Errno { e: ENOSPC }
+}
+
+fn free_inode(mut k: Kernel, mut ram: [u8], ino: u64, dir: bool) needs { Hw } fails { Errno } {
+    cut_blocks(mut k, mut ram, ino, 0)?
+    let at = inode(mut k, mut ram, ino, true)?
+    wr(mut ram, at + 4, 0, 4)
+    wr(mut ram, at + 20, wall(k), 4) // deletion time
+    wr(mut ram, at + 26, 0, 2)
+    let d = group(mut k, mut ram, (ino - 1) / k.fs.ipg, true)?
+    let bit = (ino - 1) % k.fs.ipg
+    let m = meta(mut k, mut ram, r32(ram, d + 4), true)? + bit / 8
+    ram[m] = (ram[m].to_u64() & (1 << (bit % 8) ^ 255)).to_u8()
+    add16(mut ram, d + 14, 1)
+    if dir { add16(mut ram, d + 16, MINUS1) }
+    let sb = meta(mut k, mut ram, 0, true)?
+    add32(mut ram, sb + 1024 + 16, 1)
+}
+
+/// Read a directory's entries into the node table, all or none. Names over 57 bytes are left out.
+fn load_dir(mut k: Kernel, mut ram: [u8], n: u64) needs { Hw } fails { Errno } {
+    if k.nodes[n].ino == 0 || k.nodes[n].flags & LOADED != 0 { return }
+    try { read_dir(mut k, mut ram, n)? } catch { Errno { e } => {
+        for i in 1..NNODE { if k.nodes[i].kind != 0 && k.nodes[i].parent == n { k.nodes[i].kind = 0 } }
+        fail Errno { e }
+    } }
+    k.nodes[n].flags = k.nodes[n].flags | LOADED
+}
+
+fn read_dir(mut k: Kernel, mut ram: [u8], n: u64) needs { Hw } fails { Errno } {
+    let dir = k.nodes[n].ino
+    let node = inode(mut k, mut ram, dir, false)?
+    let size = r32(ram, node + 4)
+    let name: [u8; 64] = [0; 64]
+    for i in 0..size / PAGE {
+        let b = bmap(mut k, mut ram, dir, i, false)?
+        if b == 0 { continue }
+        let pa = meta(mut k, mut ram, b, false)?
+        let at: u64 = 0
+        while at < PAGE - 8 {
+            let ino = r32(ram, pa + at)
+            let rec = r16(ram, pa + at + 4)
+            let len = ram[pa + at + 6].to_u64()
+            if rec < 8 || at + rec > PAGE || len + 8 > rec { fail Errno { e: EIO } }
+            let dot = len <= 2 && ram[pa + at + 8] == 46 && (len == 1 || ram[pa + at + 9] == 46)
+            if ino != 0 && len != 0 && len <= 57 && !dot {
+                let x = inode(mut k, mut ram, ino, false)?
+                let kind = r16(ram, x) >> 12
+                if kind == REG || kind == DIR {
+                    for j in 0..len { name[j] = ram[pa + at + 8 + j] }
+                    let c = node_new(mut k, mut ram, n, n, name[0..len], kind, 0, if kind == REG { r32(ram, x + 4) } else { 0 })?
+                    k.nodes[c].ino = ino
+                    k.nodes[c].mtime = r32(ram, x + 16)
+                }
+            }
+            at = at + rec
+        }
+    }
+}
+
+/// Add an entry for node `c` to directory inode `dir`.
+fn dir_add(mut k: Kernel, mut ram: [u8], dir: u64, c: u64) needs { Hw } fails { Errno } {
+    let nd = k.nodes[c]
+    let need = (8 + nd.len + 3) & 0xffc
+    let i = inode(mut k, mut ram, dir, true)?
+    let blocks = r32(ram, i + 4) / PAGE
+    for b in 0..blocks + 1 {
+        let data = bmap(mut k, mut ram, dir, b, true)?
+        let pa = meta(mut k, mut ram, data, true)?
+        if b == blocks { // no room anywhere: a new block, one empty record
+            std.slice.fill(mut ram[pa..pa + PAGE], 0u8)
+            wr(mut ram, pa + 4, PAGE, 2)
+            wr(mut ram, i + 4, (b + 1) * PAGE, 4)
+        }
+        let at = pa
+        while at < pa + PAGE - 8 {
+            let rec = r16(ram, at + 4)
+            if rec < 8 || at + rec > pa + PAGE { fail Errno { e: EIO } }
+            let used = if r32(ram, at) == 0 { 0 } else { (8 + ram[at + 6].to_u64() + 3) & 0xffc }
+            if rec >= used + need {
+                if used != 0 { wr(mut ram, at + 4, used, 2) }
+                let e = at + used
+                wr(mut ram, e, nd.ino, 4)
+                wr(mut ram, e + 4, rec - used, 2)
+                wr(mut ram, e + 6, nd.len | (if nd.kind == DIR { 0x200 } else { 0x100 }), 2)
+                for j in 0..nd.len { ram[e + 8 + j] = nd.name[j] }
+                return
+            }
+            at = at + rec
+        }
+    }
+    fail Errno { e: EIO }
+}
+
+/// Point the entry of directory inode `dir` called `name` at inode `ino`, or remove it when `ino` is 0.
+fn dir_set(mut k: Kernel, mut ram: [u8], dir: u64, name: [u8], ino: u64) needs { Hw } fails { Errno } {
+    let node = inode(mut k, mut ram, dir, false)?
+    let size = r32(ram, node + 4)
+    for b in 0..size / PAGE {
+        let data = bmap(mut k, mut ram, dir, b, false)?
+        let pa = meta(mut k, mut ram, data, true)?
+        let at = pa
+        let prev: u64 = 0
+        while at < pa + PAGE - 8 {
+            let rec = r16(ram, at + 4)
+            let len = ram[at + 6].to_u64()
+            if rec < 8 || at + rec > pa + PAGE { fail Errno { e: EIO } }
+            if r32(ram, at) != 0 && len == name.len() && std.slice.eq(ram[at + 8..at + 8 + len], name) {
+                if ino != 0 || prev == 0 { wr(mut ram, at, ino, 4) } else { add16(mut ram, prev + 4, rec) }
+                return
+            }
+            prev = at
+            at = at + rec
+        }
+    }
+    fail Errno { e: EIO }
+}
+
+/// Give the new node `c` an inode in its (disk) directory. A directory starts with "." and "..".
+fn ext2_create(mut k: Kernel, mut ram: [u8], c: u64) needs { Hw } fails { Errno } {
+    let nd = k.nodes[c]
+    let dir = k.nodes[nd.parent].ino
+    let ino = alloc_inode(mut k, mut ram, nd.kind << 12 | (if nd.kind == DIR { 0o755u64 } else { 0o644 }))?
+    k.nodes[c].ino = ino
+    k.nodes[c].flags = LOADED
+    if nd.kind == DIR {
+        let data = bmap(mut k, mut ram, ino, 0, true)?
+        let pa = meta(mut k, mut ram, data, true)?
+        std.slice.fill(mut ram[pa..pa + PAGE], 0u8)
+        wr(mut ram, pa, ino, 4)
+        wr(mut ram, pa + 4, 0x0000_002e_0201_000c, 8)
+        wr(mut ram, pa + 12, dir, 4)
+        wr(mut ram, pa + 16, 0x0000_2e2e_0202_0ff4, 8)
+        let node = inode(mut k, mut ram, ino, true)?
+        wr(mut ram, node + 4, PAGE, 4)
+        let up = inode(mut k, mut ram, dir, true)?
+        add16(mut ram, up + 26, 1)
+    }
+    dir_add(mut k, mut ram, dir, c)?
+}

@@ -65,6 +65,7 @@ fn fbsd_stat(mut ram: [u8], nd: Node, ino: u64, at: u64) {
     wr(mut ram, at + 8, ino + 2, 8)
     wr(mut ram, at + 16, 1, 8)
     wr(mut ram, at + 24, nd.kind << 12 | (if nd.kind == CHR { 0o666u64 } else { 0o755 }), 2)
+    for t in 0..4u64 { wr(mut ram, at + 48 + t * 16, nd.mtime, 8) }
     wr(mut ram, at + 112, if nd.kind == REG { nd.size } else { 0 }, 8)
     wr(mut ram, at + 120, (nd.size + 511) / 512, 8)
     wr(mut ram, at + 128, PAGE, 4)
@@ -160,6 +161,18 @@ const UNBLOCKABLE: u64 = 0xffff_ffff_fffe_feff
         499 => return open(mut k, mut ram, a[0], a[1], a[2])?,
         6 => fd_close(mut k, mut ram, a[0])?,
         7 => return wait4(mut k, mut ram, a[0], a[1], a[2])?,
+        10 => unlink(mut k, mut ram, AT_FDCWD, a[0], 0)?,
+        137 => unlink(mut k, mut ram, AT_FDCWD, a[0], 1)?,
+        503 => unlink(mut k, mut ram, a[0], a[1], if a[2] & 0x800 != 0 { 1 } else { 0 })?,
+        128 => rename(mut k, mut ram, AT_FDCWD, a[0], AT_FDCWD, a[1])?,
+        501 => rename(mut k, mut ram, a[0], a[1], a[2], a[3])?,
+        136 => mkdir(mut k, mut ram, AT_FDCWD, a[0])?,
+        496 => mkdir(mut k, mut ram, a[0], a[1])?,
+        36 | 95 | 550 => fs_sync(mut k, mut ram)?, // sync, fsync, fdatasync: always everything
+        479 | 480 => {
+            let n = if nr == 480 { k.files[fd_file(k, a[0])?].node } else { found(path(mut k, mut ram, AT_FDCWD, a[0])?)? }
+            truncate(mut k, mut ram, n, a[1])?
+        }
         12 => { let n = found(path(mut k, mut ram, AT_FDCWD, a[0])?)?; chdir(mut k, n)? }
         13 => { let n = k.files[fd_file(k, a[0])?].node; chdir(mut k, n)? }
         17 => { // break: returns the new break; an address below the data segment is a query
@@ -205,8 +218,12 @@ const UNBLOCKABLE: u64 = 0xffff_ffff_fffe_feff
             Hw.wrmsr(FSBASE, v)
         }
         202 => fbsd_sysctl(mut k, mut ram, a)?,
-        116 => if a[0] != 0 { let v = now(k); fbsd_put_time(mut k, mut ram, a[0], v, 1000)? },
-        232 => { let v = now(k); fbsd_put_time(mut k, mut ram, a[1], v, 1)? } // every clock is time since boot
+        116 => if a[0] != 0 { let v = now(k) + k.epoch * 1_000_000_000; fbsd_put_time(mut k, mut ram, a[0], v, 1000)? },
+        232 => { // clocks 4, 11 and 12 are monotonic, 5, 7 and 8 uptime
+            let up = a[0] >= 4 && a[0] <= 8 || a[0] == 11 || a[0] == 12
+            let v = now(k) + (if up { 0 } else { k.epoch * 1_000_000_000 })
+            fbsd_put_time(mut k, mut ram, a[1], v, 1)?
+        }
         234 => if a[1] != 0 { fbsd_put_time(mut k, mut ram, a[1], 1, 1)? },
         240 => { let v = fbsd_time(mut k, mut ram, a[0])?; sleep(mut k, v)? }
         244 => {

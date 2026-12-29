@@ -29,7 +29,7 @@ test "boot_info reads Limine responses through their direct map" {
     let ram = Vec.filled<u8>(0x2000, 0)
     let hh: u64 = 0xffff_8000_0000_0000
     // a request array at 0x100 with responses at 0x1000, 0x1100, ...
-    for i in 0..6u64 {
+    for i in 0..7u64 {
         wr(mut ram, 0x100 + i * 48, 0xc7b1dd30df4c8b88, 8)
         wr(mut ram, 0x100 + i * 48 + 40, hh + 0x1000 + i * 0x100, 8)
     }

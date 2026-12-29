@@ -1,0 +1,75 @@
+/// NVMe: one controller, namespace 1, one I/O queue pair, one command at a time.
+namespace kernel
+
+/// Queue q: submission ring at `sq[q]`, completion ring at `cq[q]`, 64 entries each; phase flips on wrap.
+@derive(Copy) @repr(C) struct Nvme { at: u64, stride: u64, sq: [u64; 2], cq: [u64; 2], tail: [u64; 2], head: [u64; 2], phase: [u64; 2] }
+fn no_nvme() -> Nvme { Nvme { at: 0, stride: 0, sq: [0; 2], cq: [0; 2], tail: [0; 2], head: [0; 2], phase: [1; 2] } }
+
+fn nvme_cmd(mut k: Kernel, mut ram: [u8], q: u64, op: u64, ns: u64, pa: u64, d10: u64, d11: u64, d12: u64) needs { Hw } fails { Errno } {
+    let c = k.nvme
+    let s = c.sq[q] + c.tail[q] * 64
+    std.slice.fill(mut ram[s..s + 64], 0u8)
+    wr(mut ram, s, op | c.tail[q] << 16, 4)
+    wr(mut ram, s + 4, ns, 4)
+    wr(mut ram, s + 24, pa, 8)
+    wr(mut ram, s + 40, d10 | d11 << 32, 8)
+    wr(mut ram, s + 48, d12, 4)
+    k.nvme.tail[q] = (c.tail[q] + 1) % 64
+    Hw.sync(mut ram)
+    Hw.mmio_w(c.at + 0x1000 + 2 * q * c.stride, 4, k.nvme.tail[q])
+    let e = c.cq[q] + c.head[q] * 16 + 12
+    let t = now(k)
+    while true {
+        Hw.sync(mut ram)
+        if r32(ram, e) >> 16 & 1 == c.phase[q] { break }
+        if late(k, t, 10_000 * MS) { fail Errno { e: EIO } }
+    }
+    let status = r32(ram, e) >> 17
+    k.nvme.head[q] = (c.head[q] + 1) % 64
+    if k.nvme.head[q] == 0 { k.nvme.phase[q] = c.phase[q] ^ 1 }
+    Hw.mmio_w(c.at + 0x1000 + (2 * q + 1) * c.stride, 4, k.nvme.head[q])
+    if status & 0x7ff != 0 { fail Errno { e: EIO } }
+}
+
+fn nvme_ready(k: Kernel, at: u64, want: u64, limit: u64) needs { Hw } fails { Errno } {
+    let t = now(k)
+    while Hw.mmio_r(at + 0x1c, 4) & 1 != want { if late(k, t, limit) { fail Errno { e: EIO } } }
+}
+
+fn nvme_open(mut k: Kernel, mut ram: [u8], d: Pci) needs { Hw } fails { Errno } {
+    if k.nvme.at != 0 { return }
+    pci_enable(mut k, mut ram, d)?
+    let at = mmio_map(mut k, mut ram, bar(d, 0), 0x3000, 0)?
+    let cap = Hw.mmio_r(at, 4) | Hw.mmio_r(at + 4, 4) << 32
+    let limit = std.num.max(cap >> 24 & 255, 2) * 500 * MS
+    let c = no_nvme()
+    c.at = at
+    c.stride = 4 << (cap >> 32 & 15)
+    if c.stride > 0x200 || cap & 0xffff < 63 || cap >> 48 & 15 != 0 { fail Errno { e: ENODEV } }
+    for q in 0..2u64 { c.sq[q] = frame(mut k.f, mut ram)?; c.cq[q] = frame(mut k.f, mut ram)? }
+    Hw.mmio_w(at + 0x14, 4, 0)
+    nvme_ready(k, at, 0, limit)?
+    Hw.mmio_w(at + 0x24, 4, 63 << 16 | 63)
+    Hw.mmio_w(at + 0x28, 4, c.sq[0] & 0xffff_ffff)
+    Hw.mmio_w(at + 0x2c, 4, c.sq[0] >> 32)
+    Hw.mmio_w(at + 0x30, 4, c.cq[0] & 0xffff_ffff)
+    Hw.mmio_w(at + 0x34, 4, c.cq[0] >> 32)
+    Hw.sync(mut ram)
+    Hw.mmio_w(at + 0x14, 4, 0x460001) // 64-byte commands, 16-byte completions, enable
+    nvme_ready(k, at, 1, limit)?
+    k.nvme = c
+    let id = frame(mut k.f, mut ram)?
+    nvme_cmd(mut k, mut ram, 0, 6, 1, id, 0, 0, 0)? // identify namespace 1
+    let sectors = r64(ram, id)
+    let shift = ram[id + 130 + (ram[id + 26] & 15).to_u64() * 4]
+    release(mut k.f, mut ram, id)
+    if shift != 9 { fail Errno { e: ENOTSUP } } // 512-byte sectors only
+    nvme_cmd(mut k, mut ram, 0, 5, 0, c.cq[1], 63 << 16 | 1, 1, 0)?
+    nvme_cmd(mut k, mut ram, 0, 1, 0, c.sq[1], 63 << 16 | 1, 1 << 16 | 1, 0)?
+    disk_add(mut k, mut ram, NVME, 0, sectors)
+}
+
+/// `op` 2 read, 1 write, 0 flush.
+fn nvme_io(mut k: Kernel, mut ram: [u8], op: u64, lba: u64, pa: u64) needs { Hw } fails { Errno } {
+    nvme_cmd(mut k, mut ram, 1, op, 1, pa, lba & 0xffff_ffff, lba >> 32, if op == 0 { 0 } else { 7 })?
+}

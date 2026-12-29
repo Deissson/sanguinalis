@@ -128,9 +128,12 @@ fn drop_ref(mut f: Frames, mut ram: [u8], pa: u64) {
 
 /// Physical address of the PTE for `va`. When a table is missing and `make` is false: the shift of
 /// the missing entry instead (always < PAGE, where no page table can live).
-fn pte(mut f: Frames, mut ram: [u8], root: u64, va: u64, make: bool) -> u64 fails { Errno } {
+fn pte(mut f: Frames, mut ram: [u8], root: u64, va: u64, make: bool) -> u64 fails { Errno } { pte_at(mut f, mut ram, root, va, 39, make)? }
+
+/// The same for a tree whose root table is indexed by address bits `top` and up.
+fn pte_at(mut f: Frames, mut ram: [u8], root: u64, va: u64, top: u64, make: bool) -> u64 fails { Errno } {
     let t = root
-    let s: u64 = 39
+    let s = top
     while s > 12 {
         let at = t + ((va >> s) & 511) * 8
         let e = r64(ram, at)
@@ -245,26 +248,6 @@ fn map_phys(mut f: Frames, mut ram: [u8], root: u64, va: u64, len: u64, pa: u64,
         if bits & OWN != 0 { hold(mut f, mut ram, pa + i) }
         wr(mut ram, at, pa + i | bits | P | SHR, 8)
         i = i + PAGE
-    }
-}
-
-/// Map `mem` bytes at `va` whose first `len` bytes come from physical `src`; the rest is lazy zero.
-/// `share` aliases congruent file pages (copy-on-write if writable) instead of copying them.
-fn map_file(mut f: Frames, mut ram: [u8], root: u64, va: u64, mem: u64, src: u64, len: u64, bits: u64, share: bool) fails { Errno } {
-    remap(mut f, mut ram, root, va & ADDR, (va + mem + 4095) & ADDR, RESERVE, bits)?
-    let i: u64 = 0
-    while i < len {
-        let a = va + i
-        let s = src + i
-        let m = std.num.min(len - i, PAGE - (a & 4095))
-        let at = pte(mut f, mut ram, root, a, true)?
-        if share && (bits & W == 0 || m == PAGE) && (a ^ s) & 4095 == 0 {
-            wr(mut ram, at, (s & ADDR) | P | (if bits & W != 0 { bits ^ W | COW } else { bits }), 8)
-        } else {
-            let e = own(mut f, mut ram, at)?
-            std.slice.copy_within(mut ram, (e & ADDR) + (a & 4095), s, m)
-        }
-        i = i + m
     }
 }
 

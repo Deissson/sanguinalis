@@ -12,6 +12,7 @@ struct Boot {
     cmd: u64      // NUL-terminated, 0 for none
     rsdp: u64
     fb: Fb
+    time: u64     // Unix time, 0 if the loader does not say
     n: u64        // usable RAM above 1 MiB, before anything is carved out
     base: [u64; 24]
     end: [u64; 24]
@@ -28,7 +29,7 @@ fn usable(mut b: Boot, base: u64, end: u64) {
 }
 
 fn boot_info(ram: [u8], info: u64) -> Boot fails { Errno } {
-    let b = Boot { initrd: 0, initrd_len: 0, cmd: 0, rsdp: 0, fb: Fb { pa: 0, w: 0, h: 0, pitch: 0 }, n: 0, base: [0; 24], end: [0; 24] }
+    let b = Boot { initrd: 0, initrd_len: 0, cmd: 0, rsdp: 0, fb: Fb { pa: 0, w: 0, h: 0, pitch: 0 }, time: 0, n: 0, base: [0; 24], end: [0; 24] }
     if r32(ram, info) == 0x336ec578 { pvh_info(mut b, ram, info) }
     else if r64(ram, info) == 0xc7b1dd30df4c8b88 { limine_info(mut b, ram, info)? }
     else { fail Errno { e: EINVAL } }
@@ -55,9 +56,9 @@ fn pvh_info(mut b: Boot, ram: [u8], info: u64) {
 /// Limine boot protocol, base revision 3. `at` is the request array in boot.S; pointers in responses are
 /// virtual addresses inside Limine's own direct map at `hhdm`.
 fn limine_info(mut b: Boot, ram: [u8], at: u64) fails { Errno } {
-    let rsp: [u64; 6] = [0; 6]
+    let rsp: [u64; 7] = [0; 7]
     let hhdm: u64 = 0
-    for i in 0..6u64 {
+    for i in 0..7u64 {
         let p = r64(ram, at + i * 48 + 40)
         if i == 0 { hhdm = r64(ram, limine_first(ram, p)? + 8) }
         rsp[i] = if p >= hhdm { p - hhdm } else { 0 }
@@ -78,6 +79,7 @@ fn limine_info(mut b: Boot, ram: [u8], at: u64) fails { Errno } {
         b.initrd_len = r64(ram, f + 16)
     }
     if rsp[4] != 0 { let p = r64(ram, rsp[4] + 8); b.rsdp = if p >= hhdm { p - hhdm } else { p } }
+    if rsp[6] != 0 { b.time = r64(ram, rsp[6] + 8) }
     if rsp[5] != 0 { b.cmd = r64(ram, rsp[5] + 8) - hhdm }
 }
 

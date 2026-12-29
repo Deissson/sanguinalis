@@ -30,10 +30,15 @@ fn native_syscall(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errn
         17 => getcwd(mut k, mut ram, a[0], a[1])?,
         18 => return k.procs[me(k)].pid,
         19 => kill(mut k, a[0], a[1])?,
-        20 => return now(k),
+        20 => return now(k) + (if a[0] == 1 { k.epoch * 1_000_000_000 } else { 0 }), // 1: Unix time
         21 => sleep(mut k, a[0])?,
         22 => return poll(mut k, mut ram, a[0], a[1], ms_ns(a[2]))?,
         23 => ctl(mut k, mut ram, a[0], a[1], a[2])?,
+        24 => mkdir(mut k, mut ram, AT_FDCWD, a[0])?,
+        25 => unlink(mut k, mut ram, AT_FDCWD, a[0], 2)?,
+        26 => rename(mut k, mut ram, AT_FDCWD, a[0], AT_FDCWD, a[1])?,
+        27 => fs_sync(mut k, mut ram)?,
+        28 => power(mut k, mut ram, a[0])?,
         29 => { // info(struct sysinfo *)
             let s = k.scratch
             let procs: u64 = 0
@@ -54,7 +59,7 @@ fn native_syscall(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errn
 fn native_stat(mut ram: [u8], nd: Node, ino: u64, at: u64) {
     wr(mut ram, at, if nd.kind == REG { nd.size } else { 0 }, 8)
     wr(mut ram, at + 8, ino + 2, 8)
-    wr(mut ram, at + 16, 0, 8)
+    wr(mut ram, at + 16, nd.mtime, 8)
     wr(mut ram, at + 24, nd.kind << 12 | (if nd.kind == CHR { 0o666u64 } else { 0o755 }), 4)
     wr(mut ram, at + 28, 1, 4)
 }

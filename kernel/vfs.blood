@@ -22,12 +22,12 @@ fn child(nodes: [Node], dir: u64, name: [u8]) -> u64 {
     if std.slice.eq(name, b".") { return dir }
     if std.slice.eq(name, b"..") { return nodes[dir].parent }
     for i in 1..NNODE {
-        let n = nodes[i]
-        if n.kind != 0 && n.parent == dir && std.slice.eq(n.name[0..n.len], name) { return i }
+        if nodes[i].parent == dir && nodes[i].kind != 0 && nodes[i].len == name.len() && std.slice.eq(nodes[i].name[0..nodes[i].len], name) { return i }
     }
     NONE
 }
 
+/// Fails with UNREAD + node at a disk directory whose entries are not in the table yet; lookup() handles that.
 fn walk(nodes: [Node], from: u64, path: [u8]) -> Walk fails { Errno } {
     let n = path.len()
     if n == 0 { fail Errno { e: ENOENT } }
@@ -38,12 +38,15 @@ fn walk(nodes: [Node], from: u64, path: [u8]) -> Walk fails { Errno } {
         if i == n { return w }
         if w.node == NONE { fail Errno { e: ENOENT } }
         if nodes[w.node].kind != DIR { fail Errno { e: ENOTDIR } }
+        if nodes[w.node].ino != 0 && nodes[w.node].flags & LOADED == 0 { fail Errno { e: UNREAD + w.node } }
         let s = i
         while i < n && path[i] != 47 { i = i + 1 }
         w = Walk { node: child(nodes, w.node, path[s..i]), dir: w.node, at: s, len: i - s }
     }
     w
 }
+
+const UNREAD: u64 = 0x10000
 
 fn mknode(mut nodes: [Node], dir: u64, name: [u8], kind: u64, base: u64, size: u64) -> u64 fails { Errno } {
     let n = name.len()
@@ -55,6 +58,9 @@ fn mknode(mut nodes: [Node], dir: u64, name: [u8], kind: u64, base: u64, size: u
             nodes[i].base = base
             nodes[i].size = size
             nodes[i].cap = 0
+            nodes[i].ino = 0
+            nodes[i].flags = 0
+            nodes[i].mtime = 0
             nodes[i].len = n
             for j in 0..n { nodes[i].name[j] = name[j] }
             return i
@@ -62,6 +68,72 @@ fn mknode(mut nodes: [Node], dir: u64, name: [u8], kind: u64, base: u64, size: u
     }
     fail Errno { e: ENOSPC }
 }
+
+/// Create `name` in directory `dir`, on disk if the directory is.
+fn create(mut k: Kernel, mut ram: [u8], dir: u64, name: [u8], kind: u64) -> u64 needs { Hw } fails { Errno } {
+    let c = node_new(mut k, mut ram, dir, dir, name, kind, 0, 0)?
+    k.nodes[c].mtime = wall(k)
+    if k.nodes[dir].ino != 0 {
+        try { ext2_create(mut k, mut ram, c)? } catch { Errno { e } => {
+            let ino = k.nodes[c].ino
+            k.nodes[c].kind = 0
+            if ino != 0 { free_inode(mut k, mut ram, ino, kind == DIR) ?? () }
+            fail Errno { e }
+        } }
+    }
+    c
+}
+
+/// Take node `n` out of its directory: a file goes away with its last user, a directory must be empty.
+fn remove(mut k: Kernel, mut ram: [u8], n: u64) needs { Hw } fails { Errno } {
+    let nd = k.nodes[n]
+    if n == 0 || nd.flags & FIXED != 0 || nd.ino == 2 || nd.kind != REG && nd.kind != DIR { fail Errno { e: EROFS } }
+    if nd.kind == DIR {
+        load_dir(mut k, mut ram, n)?
+        if next_child(k.nodes, n, 0) != NNODE { fail Errno { e: ENOTEMPTY } }
+        for i in 0..NPROC { if k.procs[i].state == RUN && k.procs[i].cwd == n { fail Errno { e: EBUSY } } }
+    }
+    let up = k.nodes[nd.parent].ino
+    if nd.ino != 0 {
+        dir_set(mut k, mut ram, up, nd.name[0..nd.len], 0)?
+        if nd.kind == DIR { let dir = inode(mut k, mut ram, up, true)?; add16(mut ram, dir + 26, MINUS1) }
+    }
+    k.nodes[n].parent = NONE
+    if !node_open(k, n) { file_free(mut k, mut ram, n) }
+}
+const EBUSY: u64 = 16
+
+/// rename(2) within one file system; an existing target is replaced.
+fn move_node(mut k: Kernel, mut ram: [u8], n: u64, dir: u64, to: u64, name: [u8]) needs { Hw } fails { Errno } {
+    let nd = k.nodes[n]
+    if n == to { return }
+    if n == 0 || nd.flags & FIXED != 0 || nd.ino == 2 || nd.kind == CHR { fail Errno { e: EROFS } }
+    if (nd.ino != 0) != (k.nodes[dir].ino != 0) { fail Errno { e: EXDEV } }
+    if name.len() > 57 { fail Errno { e: ENAMETOOLONG } }
+    let up = dir
+    while up != 0 && up != NONE { if up == n { fail Errno { e: EINVAL } }; up = k.nodes[up].parent } // into itself
+    if to != NONE {
+        if (k.nodes[to].kind == DIR) != (nd.kind == DIR) { fail Errno { e: if nd.kind == DIR { ENOTDIR } else { EISDIR } } }
+        remove(mut k, mut ram, to)?
+    }
+    let old = k.nodes[nd.parent].ino
+    k.nodes[n].len = name.len()
+    for j in 0..name.len() { k.nodes[n].name[j] = name[j] }
+    k.nodes[n].parent = dir
+    if nd.ino != 0 { // the new entry first, so an interruption leaves two names rather than none
+        let new = k.nodes[dir].ino
+        dir_add(mut k, mut ram, new, n)?
+        dir_set(mut k, mut ram, old, nd.name[0..nd.len], 0)?
+        if nd.kind == DIR && new != old {
+            dir_set(mut k, mut ram, nd.ino, b"..", new)?
+            let from = inode(mut k, mut ram, old, true)?
+            add16(mut ram, from + 26, MINUS1)
+            let into = inode(mut k, mut ram, new, true)?
+            add16(mut ram, into + 26, 1)
+        }
+    }
+}
+const EXDEV: u64 = 18
 
 /// Boot image (scripts/mkramfs.py): u64 count, then 128-byte entries { path[112], offset, size },
 /// directories first with size == !0; file data is page-aligned so ELF text can be mapped in place.
@@ -74,9 +146,11 @@ fn mount(mut nodes: [Node], ram: [u8], img: u64) -> u64 fails { Errno } {
         let w = walk(nodes, 0, ram[at..at + n])?
         let size = r64(ram, at + 120)
         let dir = size == std.u64.MAX
-        mknode(mut nodes, w.dir, ram[at + w.at..at + w.at + w.len], if dir { DIR } else { REG },
-            img + r64(ram, at + 112), if dir { 0 } else { size })?
+        let c = mknode(mut nodes, w.dir, ram[at + w.at..at + w.at + w.len], if dir { DIR } else { REG },
+            if dir { 0 } else { img + r64(ram, at + 112) }, if dir { 0 } else { size })?
+        if !dir { nodes[c].flags = FIXED }
     }
+    mknode(mut nodes, 0, b"data", DIR, 0, 0)?
     // device nodes sit in table order, so node == first + base
     let dev = mknode(mut nodes, 0, b"dev", DIR, 0, 0)?
     let pts = mknode(mut nodes, dev, b"pts", DIR, 0, 0)?
@@ -110,7 +184,7 @@ fn node_open(k: Kernel, node: u64) -> bool {
     false
 }
 
-/// Transfer up to `n` bytes between open file `fi` and physical memory at `pa` (one page at most).
+/// Transfer up to `n` bytes between open file `fi` and physical memory at `pa` (within one page).
 fn node_io(mut k: Kernel, mut ram: [u8], fi: u64, pa: u64, n: u64, out: bool) -> u64 needs { Hw } fails { Errno } {
     let i = k.files[fi].node
     let nd = k.nodes[i]
@@ -119,25 +193,10 @@ fn node_io(mut k: Kernel, mut ram: [u8], fi: u64, pa: u64, n: u64, out: bool) ->
     if nd.kind == REG {
         if out {
             if k.files[fi].mode & 8 != 0 { pos = nd.size }
-            if pos >= UMAX { fail Errno { e: EINVAL } }
-            let end = pos + n
-            if end > nd.cap {
-                let cap = (end * 2 + 4095) & ADDR
-                let b = bump(mut k.f, cap / PAGE)?
-                std.slice.copy_within(mut ram, b, nd.base, nd.size)
-                let old: u64 = 0
-                while old < nd.cap { release(mut k.f, mut ram, nd.base + old); old = old + PAGE }
-                nd.base = b
-                nd.cap = cap
-            }
-            if pos > nd.size { std.slice.fill(mut ram[nd.base + nd.size..nd.base + pos], 0u8) }
-            std.slice.copy_within(mut ram, nd.base + pos, pa, n)
-            nd.size = std.num.max(nd.size, end)
-            k.nodes[i] = nd
-        } else {
-            m = std.num.min(n, nd.size - std.num.min(pos, nd.size))
-            std.slice.copy_within(mut ram, pa, nd.base + pos, m)
-        }
+            if pos + n > FMAX { fail Errno { e: EFBIG } }
+        } else { m = std.num.min(n, nd.size - std.num.min(pos, nd.size)) }
+        file_copy(mut k, mut ram, i, pos, pa, m, out)?
+        if out && pos + m > nd.size { set_size(mut k, mut ram, i, pos + m)? }
         k.files[fi].pos = pos + m
     } else if nd.kind == CHR {
         if nd.base >= DEV_TTY {
@@ -169,13 +228,16 @@ fn node_io(mut k: Kernel, mut ram: [u8], fi: u64, pa: u64, n: u64, out: bool) ->
     m
 }
 
-/// Drop one reference; the last close of a pipe frees it.
-fn file_close(mut k: Kernel, mut ram: [u8], fi: u64) {
+/// Drop one reference; the last close of a pipe or an unlinked file frees it.
+fn file_close(mut k: Kernel, mut ram: [u8], fi: u64) needs { Hw } {
     k.files[fi].refs = k.files[fi].refs - 1
     let i = k.files[fi].node
     if k.files[fi].refs == 0 && k.nodes[i].kind == FIFO && !has_end(k.files, i, 0) && !has_end(k.files, i, 1) {
         release(mut k.f, mut ram, k.nodes[i].base)
         k.nodes[i].kind = 0
+    }
+    if k.files[fi].refs == 0 && k.nodes[i].parent == NONE && (k.nodes[i].kind == REG || k.nodes[i].kind == DIR) && !node_open(k, i) {
+        file_free(mut k, mut ram, i)
     }
     if COMPAT_FREEBSD && k.files[fi].refs == 0 && k.nodes[i].kind == KQ {
         release(mut k.f, mut ram, k.nodes[i].base)

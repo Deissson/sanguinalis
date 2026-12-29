@@ -55,5 +55,5 @@ CPU=max case_ freebsd sh-cpumax 5 "$FRC" $F/static/sh /etc/rc.freebsd
 MEM=32 case_ freebsd sh-32m 5 "$FRC" $F/static/sh /etc/rc.freebsd
 MEM=1024 case_ freebsd sh-1g 5 "$FRC" $F/static/sh /etc/rc.freebsd
 wait
-for n in $list; do cat "$O/$n.res"; done | tee "$O/summary.txt"
+{ for n in $list; do cat "$O/$n.res"; done; [ -n "$only" ] && [ "$only" != disk ] || "$R/scripts/disk_test.sh"; } | tee "$O/summary.txt"
 ! grep -q ^FAIL "$O/summary.txt"

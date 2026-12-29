@@ -1,0 +1,185 @@
+/// ext2 on a RAM disk: a formatter just big enough for the tests, a consistency checker, and random operations.
+/// scripts/disk_test.sh repeats the real thing in QEMU with mkfs.ext2 and e2fsck on the other side.
+namespace kernel
+
+const DISK: u64 = 0x500000
+const DBLK: u64 = 256 // 1 MiB
+
+/// One group, 64 inodes of 128 bytes: superblock 0, descriptors 1, bitmaps 2 and 3, inodes 4 and 5, root 6.
+fn t_mkfs(mut ram: Vec<u8>) {
+    // inodes, blocks, reserved, free blocks, free inodes, first block, block size, ...
+    let sb = DISK + 1024
+    let words: [u64; 26] = [64, DBLK, 0, DBLK - 7, 54, 0, 2, 2, 32768, 32768, 64, 0, 0, 0xffff << 16, 0x1ef53, 0, 0, 0, 0, 1, 0, 11, 128, 0, 2, 0]
+    for i in 0..26u64 { wr(mut ram, sb + i * 4, words[i], 4) }
+    // s_magic sits at 56, s_rev_level at 76, s_first_ino at 84, s_inode_size at 88, s_feature_incompat at 96
+    wr(mut ram, sb + 56, 0x1ef53, 4)
+    wr(mut ram, sb + 76, 1, 4)
+    let name = b"sanguinalis"
+    for i in 0..11u64 { ram[sb + 120 + i] = name[i] }
+    let gd = DISK + PAGE
+    wr(mut ram, gd, 2 | 3 << 32, 8)
+    wr(mut ram, gd + 8, 4 | (DBLK - 7) << 32 | 54 << 48, 8)
+    wr(mut ram, gd + 16, 1, 2)
+    wr(mut ram, DISK + 2 * PAGE, 0x7f, 1)
+    wr(mut ram, DISK + 3 * PAGE, 0x3ff, 2)
+    let root = DISK + 4 * PAGE + 128
+    wr(mut ram, root, 0x41ed | PAGE << 32, 8)
+    wr(mut ram, root + 26, 2, 2)
+    wr(mut ram, root + 28, 8, 4)
+    wr(mut ram, root + 40, 6, 4)
+    let d = DISK + 6 * PAGE
+    wr(mut ram, d, 2, 4)
+    wr(mut ram, d + 4, 0x0000_002e_0201_000c, 8)
+    wr(mut ram, d + 12, 2, 4)
+    wr(mut ram, d + 16, 0x0000_2e2e_0202_0ff4, 8)
+}
+
+fn t_disk(mut k: Kernel) -> Vec<u8> needs { Hw } fails { Errno } {
+    let ram = t_boot(NATIVE)
+    ram.append_copy(Vec.filled<u8>(DBLK * PAGE, 0))
+    t_mkfs(mut ram)
+    t_up(mut k, mut ram)?
+    disk_add(mut k, mut ram, MEMDISK, DISK, DBLK * 8)
+    ram
+}
+
+fn t_bit(ram: Vec<u8>, map: u64, i: u64) -> bool { ram[DISK + map * PAGE + i / 8].to_u64() >> (i % 8) & 1 != 0 }
+
+/// Cross-check bitmaps, counts and block pointers of the on-disk image; 0 when it is consistent.
+fn t_fsck(ram: Vec<u8>) -> u64 {
+    let seen: [bool; 256] = [false; 256]
+    for i in 0..6u64 { seen[i] = true }
+    let inodes: u64 = 10
+    for i in 1..64u64 {
+        let at = DISK + 4 * PAGE + i * 128
+        if i != 1 && i < 10 { continue }
+        let used = r16(ram, at + 26) != 0
+        if used != t_bit(ram, 3, i) { return 1 }
+        if !used { continue }
+        if i != 1 { inodes = inodes + 1 }
+        let n: u64 = 0
+        for j in 0..13u64 {
+            let b = r32(ram, at + 40 + j * 4)
+            if b == 0 { continue }
+            if b >= DBLK || seen[b] { return 2 }
+            seen[b] = true
+            n = n + 1
+            if j == 12 {
+                for q in 0..1024u64 {
+                    let c = r32(ram, DISK + b * PAGE + q * 4)
+                    if c == 0 { continue }
+                    if c >= DBLK || seen[c] { return 3 }
+                    seen[c] = true
+                    n = n + 1
+                }
+            }
+        }
+        if r32(ram, at + 28) != n * 8 { return 4 }
+    }
+    let free: u64 = 0
+    for b in 0..DBLK { if seen[b] != t_bit(ram, 2, b) { return 5 }; if !seen[b] { free = free + 1 } }
+    let gd = DISK + PAGE
+    if r16(ram, gd + 12) != free || r32(ram, DISK + 1024 + 12) != free { return 6 }
+    if r16(ram, gd + 14) != 64 - inodes || r32(ram, DISK + 1024 + 16) != 64 - inodes { return 7 }
+    if r16(ram, DISK + 1024 + 58) != 1 { return 8 }
+    0
+}
+
+test "ext2: files survive a remount" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_disk(mut k)?
+        assert k.fs.on == 1 && t_fsck(ram) == 0
+        t_put(mut k, mut ram, DATA, b"/data/a\0")?
+        assert t_sys(mut k, mut ram, 24, [DATA, 0, 0, 0, 0, 0])? == 0
+        assert (try t_sys(mut k, mut ram, 24, [DATA, 0, 0, 0, 0, 0])) is .Err(Errno { e: 17 })
+        t_put(mut k, mut ram, DATA, b"/data/a/f\0")?
+        let fd = t_sys(mut k, mut ram, 3, [DATA, 0x202, 0, 0, 0, 0])?
+        for i in 0..20u64 { // 80 KiB: past the direct blocks
+            t_put(mut k, mut ram, DATA + 64, [(i + 1).to_u8()])?
+            assert t_sys(mut k, mut ram, 2, [fd, DATA + 64, 4096, 0, 0, 0])? == 4096
+        }
+        assert t_sys(mut k, mut ram, 27, [0; 6])? == 0
+        assert t_fsck(ram) == 0
+        // a second machine finds the same bytes
+        let disk = ram[DISK..DISK + DBLK * PAGE].to_vec()
+        let k2 = new_kernel()
+        let r2 = t_boot(NATIVE)
+        r2.append_copy(disk)
+        t_up(mut k2, mut r2)?
+        disk_add(mut k2, mut r2, MEMDISK, DISK, DBLK * 8)
+        t_put(mut k2, mut r2, DATA, b"/data/a/f\0")?
+        let fd = t_sys(mut k2, mut r2, 3, [DATA, 0, 0, 0, 0, 0])?
+        assert t_sys(mut k2, mut r2, 5, [fd, 19 * 4096, 0, 0, 0, 0])? == 19 * 4096
+        assert t_sys(mut k2, mut r2, 1, [fd, DATA + 64, 100, 0, 0, 0])? == 100
+        assert t_u64(mut k2, mut r2, DATA + 64)? & 255 == 20
+        assert t_sys(mut k2, mut r2, 5, [fd, 0, 2, 0, 0, 0])? == 20 * 4096
+        // unlink while open keeps the file, the last close frees it
+        assert t_sys(mut k2, mut r2, 25, [DATA, 0, 0, 0, 0, 0])? == 0
+        assert t_sys(mut k2, mut r2, 27, [0; 6])? == 0
+        assert t_sys(mut k2, mut r2, 4, [fd, 0, 0, 0, 0, 0])? == 0
+        assert t_sys(mut k2, mut r2, 27, [0; 6])? == 0
+        assert t_fsck(r2) == 0 && r16(r2, DISK + PAGE + 12) == DBLK - 8
+    }
+}
+
+// Random create, write, truncate, rename and unlink; the image must check out after every sync.
+test "ext2: random operations keep the disk consistent" (seed: u64) {
+    let s = seed + 1
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_disk(mut k)?
+        let names = [b"/data/a\0", b"/data/b\0", b"/data/c\0", b"/data/d\0"]
+        let subs = [b"/data/a/x\0", b"/data/b/y\0", b"/data/c/z\0", b"/data/a/w\0"]
+        for step in 0..300u64 {
+            if t_pick(mut s, 3) == 0 { t_put(mut k, mut ram, DATA, names[t_pick(mut s, 4)])? } else { t_put(mut k, mut ram, DATA, subs[t_pick(mut s, 4)])? }
+            if t_pick(mut s, 3) == 0 { t_put(mut k, mut ram, DATA + 32, names[t_pick(mut s, 4)])? } else { t_put(mut k, mut ram, DATA + 32, subs[t_pick(mut s, 4)])? }
+            let r = match t_pick(mut s, 6) {
+                0 => try t_sys(mut k, mut ram, 24, [DATA, 0, 0, 0, 0, 0]),
+                1 => try t_sys(mut k, mut ram, 25, [DATA, 0, 0, 0, 0, 0]),
+                2 => try t_sys(mut k, mut ram, 26, [DATA, DATA + 32, 0, 0, 0, 0]),
+                _ => {
+                    let r = try t_sys(mut k, mut ram, 3, [DATA, 0x202 | (if t_pick(mut s, 4) == 0 { 0x400 } else { 0 }), 0, 0, 0, 0])
+                    if r is .Ok(fd) {
+                        let _ = t_sys(mut k, mut ram, 5, [fd, t_pick(mut s, 60) * 4000, 0, 0, 0, 0])?
+                        for _ in 0..t_pick(mut s, 12) { let _ = try t_sys(mut k, mut ram, 2, [fd, DATA, 4096 - DATA % 4096, 0, 0, 0]) }
+                        if t_pick(mut s, 3) == 0 { truncate(mut k, mut ram, k.files[fd_file(k, fd)?].node, t_pick(mut s, 200000)) ?? () }
+                        let _ = t_sys(mut k, mut ram, 4, [fd, 0, 0, 0, 0, 0])?
+                    }
+                    r
+                }
+            }
+            if r is .Err(Errno { e }) { assert e == 2 || e == 17 || e == 20 || e == 21 || e == 22 || e == 28 || e == 66 }
+            if step % 10 == 9 { assert t_sys(mut k, mut ram, 27, [0; 6])? == 0; assert t_fsck(ram) == 0 }
+        }
+    }
+}
+
+// A damaged file system may fail, never trap.
+test "ext2: corrupted metadata is refused, not trusted" (seed: u64) {
+    let s = seed + 1
+    provide { FakeHw } {
+        for _ in 0..30u64 {
+            let k = new_kernel()
+            let ram = t_boot(NATIVE)
+            ram.append_copy(Vec.filled<u8>(DBLK * PAGE, 0))
+            t_mkfs(mut ram)
+            for _ in 0..1 + t_pick(mut s, 6) {
+                let at = match t_pick(mut s, 4) { 0 => 1024 + t_pick(mut s, 110), 1 => PAGE + t_pick(mut s, 32), 2 => 4 * PAGE + 128 + t_pick(mut s, 128), _ => 6 * PAGE + t_pick(mut s, 32) }
+                ram[DISK + at] = t_pick(mut s, 256).to_u8()
+            }
+            t_up(mut k, mut ram)?
+            disk_add(mut k, mut ram, MEMDISK, DISK, DBLK * 8)
+            t_put(mut k, mut ram, DATA, b"/data/a\0/data/b/c\0/data/b\0")?
+            let _ = try t_sys(mut k, mut ram, 24, [DATA + 18, 0, 0, 0, 0, 0])
+            for p in [DATA, DATA + 8] {
+                if (try t_sys(mut k, mut ram, 3, [p, 0x202, 0, 0, 0, 0])) is .Ok(fd) {
+                    let _ = try t_sys(mut k, mut ram, 2, [fd, DATA, 4096, 0, 0, 0])
+                    let _ = try t_sys(mut k, mut ram, 4, [fd, 0, 0, 0, 0, 0])
+                }
+                let _ = try t_sys(mut k, mut ram, 25, [p, 0, 0, 0, 0, 0])
+            }
+            let _ = try t_sys(mut k, mut ram, 27, [0; 6])
+        }
+    }
+}

@@ -1,0 +1,104 @@
+/// Block devices. Every transfer is one 4 KiB page, issued and polled to completion.
+/// The only partition ever mounted, and so ever written, is the one named `sanguinalis-data` in a GPT, or a whole
+/// disk whose ext2 volume label is `sanguinalis`.
+namespace kernel
+
+const VIRTIO: u64 = 1
+const NVME: u64 = 2
+const USB: u64 = 3
+const MEMDISK: u64 = 4 // unit tests: the disk is a piece of RAM starting at `unit`
+
+@derive(Copy) @repr(C) struct Disk { kind: u64, unit: u64, sectors: u64 }
+
+fn disk_io(mut k: Kernel, mut ram: [u8], d: u64, lba: u64, pa: u64, write: bool) needs { Hw } fails { Errno } {
+    let q = k.disks[d]
+    if lba + 8 > q.sectors { fail Errno { e: EIO } }
+    if CONFIG_VIRTIO_BLK && q.kind == VIRTIO { vblk_io(mut k, mut ram, q.unit, if write { 1 } else { 0 }, lba, pa)? }
+    else if CONFIG_NVME && q.kind == NVME { nvme_io(mut k, mut ram, if write { 1 } else { 2 }, lba, pa)? }
+    else if CONFIG_USB_MSC && q.kind == USB { msc_io(mut k, mut ram, q.unit, if write { 0x2a } else { 0x28 }, lba, pa)? }
+    else if CONFIG_MEMDISK && q.kind == MEMDISK {
+        if write { std.slice.copy_within(mut ram, q.unit + lba * 512, pa, PAGE) } else { std.slice.copy_within(mut ram, pa, q.unit + lba * 512, PAGE) }
+    } else { fail Errno { e: EIO } }
+}
+
+fn disk_flush(mut k: Kernel, mut ram: [u8]) needs { Hw } fails { Errno } {
+    let q = k.disks[k.fs.disk]
+    if CONFIG_VIRTIO_BLK && q.kind == VIRTIO { vblk_io(mut k, mut ram, q.unit, 4, 0, 0)? }
+    if CONFIG_NVME && q.kind == NVME { nvme_io(mut k, mut ram, 0, 0, 0)? }
+    if CONFIG_USB_MSC && q.kind == USB { msc_io(mut k, mut ram, q.unit, 0x35, 0, 0)? }
+}
+
+/// Register a disk and mount its data partition, if it has one and nothing is mounted yet.
+fn disk_add(mut k: Kernel, mut ram: [u8], kind: u64, unit: u64, sectors: u64) needs { Hw } {
+    if k.ndisk == 4 { return }
+    let d = k.ndisk
+    k.disks[d] = Disk { kind, unit, sectors }
+    k.ndisk = d + 1
+    puts(b"disk: ")
+    puts(match kind { VIRTIO => b"virtio ", NVME => b"nvme   ", _ => b"usb    " })
+    num(sectors / 2048, 10)
+    puts(b" MiB\n")
+    if k.fs.on == 0 { try { find_data(mut k, mut ram, d)? } catch { Errno { e } => { puts(b"disk: error "); num(e, 10); puts(b"\n") } } }
+}
+
+const LABEL: [u8; 16] = [115, 97, 110, 103, 117, 105, 110, 97, 108, 105, 115, 45, 100, 97, 116, 97] // sanguinalis-data
+
+fn find_data(mut k: Kernel, mut ram: [u8], d: u64) needs { Hw } fails { Errno } {
+    let pa = frame(mut k.f, mut ram)?
+    let r = try { find_part(mut k, mut ram, d, pa)? } catch { Errno { e } => { release(mut k.f, mut ram, pa); fail Errno { e } } }
+    release(mut k.f, mut ram, pa)
+    if r == NONE32 { return }
+    let start = r
+    try { ext2_mount(mut k, mut ram, d, start)? }
+    catch { Errno { e } => { if k.fs.tree != 0 { drop_tree(mut k.f, mut ram, k.fs.tree, 3); k.fs.tree = 0 }; fail Errno { e } } }
+    let n = found(walk(k.nodes, 0, b"/data")?)?
+    k.nodes[n].ino = 2
+    puts(b"disk: /data mounted\n")
+}
+
+/// First sector of the data partition of disk `d`, or NONE32. `pa` is a page to read into.
+fn find_part(mut k: Kernel, mut ram: [u8], d: u64, pa: u64) -> u64 needs { Hw } fails { Errno } {
+    if k.disks[d].sectors < 64 { return NONE32 }
+    disk_io(mut k, mut ram, d, 0, pa, false)?
+    if r16(ram, pa + 1080) == 0xef53 && std.slice.eq(ram[pa + 1144..pa + 1155], LABEL[0..11]) && ram[pa + 1155] == 0 { return 0 }
+    if r64(ram, pa + 512) != 0x5452415020494645 { return NONE32 } // "EFI PART"
+    let table = r64(ram, pa + 512 + 72)
+    let count = r32(ram, pa + 512 + 80)
+    if r32(ram, pa + 512 + 84) != 128 || count > 128 || table > k.disks[d].sectors - 64 { return NONE32 }
+    for i in 0..count {
+        if i % 32 == 0 { disk_io(mut k, mut ram, d, table + i / 4, pa, false)? }
+        let e = pa + i % 32 * 128
+        let same = r64(ram, e) != 0 && r16(ram, e + 56 + 32) == 0
+        for j in 0..16u64 { if r16(ram, e + 56 + j * 2) != LABEL[j].to_u64() { same = false } }
+        if same { return r64(ram, e + 32) }
+    }
+    NONE32
+}
+
+/// Has `ns` passed since `t0`? For busy-waits on hardware.
+fn late(k: Kernel, t0: u64, ns: u64) -> bool needs { Hw } { now(k) - t0 > ns }
+const MS: u64 = 1_000_000
+
+fn delay(k: Kernel, ns: u64) needs { Hw } {
+    let t = now(k)
+    while !late(k, t, ns) { }
+}
+
+/// Find drivers for everything on the PCI bus.
+fn probe(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    for i in 0..k.npci {
+        let d = k.pci[i]
+        try {
+            if d.id & 0xffff == 0x1af4 { virtio_probe(mut k, mut ram, d)? }
+            else if CONFIG_NVME && d.class == 0x010802 { nvme_open(mut k, mut ram, d)? }
+            else if XHCI && d.class == 0x0c0330 { xhci_open(mut k, mut ram, d)? }
+        } catch { Errno { e } => {
+            puts(b"pci ")
+            num(d.id, 16)
+            puts(b": error ")
+            num(e, 10)
+            puts(b"\n")
+        } }
+    }
+}
+const XHCI: bool = CONFIG_USB_MSC || CONFIG_XHCI_HID

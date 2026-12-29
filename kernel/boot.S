@@ -473,6 +473,7 @@ requests:
 	request 0x3e7e279702be32af, 0xca1c4f3bd1280cee  /* modules */
 	request 0xc5e77b6b397e7b43, 0x27637845accdcf3c  /* ACPI RSDP */
 	request 0x4b161536e598651e, 0xb390ad4a2f1f303a  /* command line */
+	request 0x502746e184c088aa, 0xfbc5ec83e6327893  /* date at boot */
 req_addr:
 	request 0x71ba76863cc55f63, 0xb2644a48c516a487  /* executable address */
 
@@ -493,4 +494,4 @@ kstack_top:
 ramlen:	.quad 0
 	.balign 64
 	.globl kstate
-kstate:	.skip 0x28000                   /* >= size_of<Kernel>, checked by a host test */
+kstate:	.skip 0x50000                   /* >= size_of<Kernel>, checked by a host test */

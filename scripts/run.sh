@@ -1,17 +1,18 @@
 #!/bin/sh
 # scripts/run.sh [kernel command line]   (default: /bin/sh /etc/rc)
-# env: MEM MiB, CPU, LIMIT seconds, QEMU_ARGS; UEFI=1 boots through OVMF and Limine instead of `-kernel`.
+# env: MEM MiB, CPU, LIMIT seconds, QEMU_ARGS; UEFI=1 boots through OVMF and Limine instead of `-kernel`;
+# USB=image boots that whole-disk image the same way and lets the machine write to it.
 # Exit status is the init program's status (99 = kernel panic, 124 = timeout).
 set -u
 . "$(dirname "$0")/env.sh"
 [ $# -gt 0 ] || set -- /bin/sh /etc/rc
-if [ "${UEFI:-0}" = 1 ]; then
+if [ "${UEFI:-0}" = 1 ] || [ -n "${USB:-}" ]; then
 	tmp=$(mktemp -d "$R/build/uefi.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
-	"$R/scripts/esp.sh" "$tmp/esp.img" "$*" || exit 97
+	[ -n "${USB:-}" ] || "$R/scripts/esp.sh" "$tmp/esp.img" "$*" || exit 97
 	cp "$T/tools3/usr/share/OVMF/OVMF_VARS_4M.fd" "$tmp/vars.fd"
 	set -- -drive "if=pflash,format=raw,readonly=on,file=$T/tools3/usr/share/OVMF/OVMF_CODE_4M.fd" \
 		-drive "if=pflash,format=raw,file=$tmp/vars.fd" -device qemu-xhci,id=boot \
-		-drive "if=none,id=esp,format=raw,file=$tmp/esp.img" -device usb-storage,bus=boot.0,drive=esp,bootindex=0
+		-drive "if=none,id=esp,format=raw,file=${USB:-$tmp/esp.img}" -device usb-storage,bus=boot.0,drive=esp,bootindex=0
 else
 	set -- -kernel "$K/kernel.elf" -initrd "$K/ramfs.img" -append "$*"
 fi

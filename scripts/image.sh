@@ -4,8 +4,9 @@ set -eu
 . "$(dirname "$0")/env.sh"
 U=$R/build/user; B=$T/freebsd/bin; F=compat/freebsd
 mkdir -p "$K"
-set -- tmp= etc/motd="$R/rootfs/etc/motd" etc/rc="$R/rootfs/etc/rc" bin/sh="$U/sh" bin/abi="$U/abi" bin/stress="$U/stress"
-for t in echo cat ls pwd uname wc kill mkdir rm mv cp sync sleep true false; do set -- "$@" "bin/$t=$U/box"; done
+set -- tmp= etc/motd="$R/rootfs/etc/motd" etc/rc="$R/rootfs/etc/rc" bin/sh="$U/sh" bin/abi="$U/abi" bin/stress="$U/stress" \
+	etc/rc.disk1="$R/rootfs/etc/rc.disk1" etc/rc.disk2="$R/rootfs/etc/rc.disk2"
+for t in echo cat ls pwd uname wc kill mkdir rm mv cp sync sleep true false cmp poweroff reboot; do set -- "$@" "bin/$t=$U/box"; done
 if [ "${SANGUINALIS_COMPAT_FREEBSD:-0}" = 1 ]; then
 	set -- "$@" "etc/rc.freebsd=$R/rootfs/etc/rc.freebsd" "etc/rc.pipe=$R/rootfs/etc/rc.pipe" "etc/rc.dyn=$R/rootfs/etc/rc.dyn" "$F/usr/sbin/nologin=$B/nologin"
 	for f in echo cat ls sh pwd uname abi; do set -- "$@" "$F/static/$f=$B/$f"; done

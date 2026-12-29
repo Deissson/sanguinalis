@@ -120,6 +120,26 @@ static int cp(int c, char **v)
 	return 0;
 }
 static int synccmd(int c, char **v) { return sync() < 0 ? fail("sync") : 0; }
+static int poweroff(int c, char **v) { return reboot(1) < 0 ? fail("poweroff") : 0; }
+static int rebootcmd(int c, char **v) { return reboot(0) < 0 ? fail("reboot") : 0; }
+static int cmp(int c, char **v)
+{
+	static char buf[2][4096];
+	int a = c == 3 ? open(v[1], O_RDONLY) : -1, b = c == 3 ? open(v[2], O_RDONLY) : -1;
+	if (a < 0 || b < 0)
+		return fail(c != 3 ? "usage: cmp a b" : a < 0 ? v[1] : v[2]);
+	for (long at = 0;;) {
+		ssize_t n = read(a, buf[0], 4096), m = read(b, buf[1], 4096);
+		for (ssize_t i = 0; i < n || i < m; i++)
+			if (i >= n || i >= m || buf[0][i] != buf[1][i]) {
+				printf("%s %s differ at byte %ld\n", v[1], v[2], at + i);
+				return 1;
+			}
+		if (n <= 0)
+			return 0;
+		at += n;
+	}
+}
 static int sleepcmd(int c, char **v) { return c < 2 ? 2 : nanosleep_ns(strtol(v[1], 0, 10) * 1000000000ul) < 0; }
 static int truecmd(int c, char **v) { return 0; }
 static int falsecmd(int c, char **v) { return 1; }
@@ -127,7 +147,8 @@ static int falsecmd(int c, char **v) { return 1; }
 static const struct { const char *name; int (*fn)(int, char **); } tools[] = {
 	{ "echo", echo }, { "cat", cat }, { "ls", ls }, { "pwd", pwd }, { "uname", uname }, { "wc", wc }, { "kill", killcmd },
 	{ "mkdir", mkdircmd }, { "rm", rm }, { "mv", mv }, { "cp", cp }, { "sync", synccmd }, { "sleep", sleepcmd },
-	{ "true", truecmd }, { "false", falsecmd },
+	{ "true", truecmd }, { "false", falsecmd }, { "cmp", cmp },
+	{ "poweroff", poweroff }, { "reboot", rebootcmd },
 };
 
 int main(int argc, char **argv)

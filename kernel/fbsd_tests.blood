@@ -20,21 +20,20 @@ test "freebsd: boot loads init with the FreeBSD start-up contract" {
     }
 }
 
-test "freebsd: files: open, read, seek, stat, copy-up on write" {
+test "freebsd: files: open, read, seek, stat; the boot image is read-only" {
     if !COMPAT_FREEBSD { return }
     provide { FakeHw } {
         let k = new_kernel()
         let ram = t_boot(FREEBSD)
         t_up(mut k, mut ram)?
         t_put(mut k, mut ram, DATA, b"/etc/../etc//motd\0")?
-        let fd = t_sys(mut k, mut ram, 499, [AT_FDCWD, DATA, 2, 0, 0, 0])?
+        assert (try t_sys(mut k, mut ram, 499, [AT_FDCWD, DATA, 2, 0, 0, 0])) is .Err(Errno { e: 30 })
+        let fd = t_sys(mut k, mut ram, 499, [AT_FDCWD, DATA, 0, 0, 0, 0])?
         assert fd == 3
         assert t_sys(mut k, mut ram, 3, [fd, DATA + 64, 100, 0, 0, 0])? == 6
         assert t_u64(mut k, mut ram, DATA + 64)? == 0x0a6f6c6c6568
         assert t_sys(mut k, mut ram, 3, [fd, DATA + 64, 100, 0, 0, 0])? == 0
         assert t_sys(mut k, mut ram, 478, [fd, 1, 0, 0, 0, 0])? == 1
-        assert t_sys(mut k, mut ram, 4, [fd, DATA, 1, 0, 0, 0])? == 1
-        assert ram[IMG + 0x3001] == 'e' // the boot image itself is never written
         assert t_sys(mut k, mut ram, 551, [fd, DATA + 256, 0, 0, 0, 0])? == 0
         assert t_u64(mut k, mut ram, DATA + 256 + 112)? == 6 && t_u64(mut k, mut ram, DATA + 256 + 24)? & 0xf000 == 0x8000
         assert t_sys(mut k, mut ram, 6, [fd, 0, 0, 0, 0, 0])? == 0

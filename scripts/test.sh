@@ -6,7 +6,7 @@ set -eu
 mkdir -p "$R/build"
 one() {
 	D=$R/build/test-$1/kernel
-	SANGUINALIS_COMPAT_FREEBSD=$1 "$R/scripts/config.sh" "$D"
+	CONFIG_MEMDISK=1 SANGUINALIS_COMPAT_FREEBSD=$1 "$R/scripts/config.sh" "$D"
 	v=$1; shift
 	cd "$D" && { echo "== SANGUINALIS_COMPAT_FREEBSD=$v"; blood check && timeout "${LIMIT:-120}" blood test "$@"; } >"$R/build/test-$v.log" 2>&1
 }

@@ -1,0 +1,213 @@
+/// File contents. A boot-image file is one contiguous, immutable run at `base`. Every other file is a tree of
+/// 4 KiB pages (`base` is its root, the same format as a page table), filled from disk on first use when the node
+/// has an ext2 inode. The ext2 metadata cache is one more such tree, indexed by block number.
+namespace kernel
+
+const FIXED: u64 = 1     // Node.flags: contiguous boot-image file
+const LOADED: u64 = 2  // directory entries of an ext2 directory are in the node table
+const DIRTY: u64 = 4   // some page has MOD set
+const MOD: u64 = 0x40  // leaf bit: newer than the disk
+const FMAX: u64 = 1 << 30 // largest file: one two-level tree
+
+const EROFS: u64 = 30
+const ENOTEMPTY: u64 = 66
+
+/// Physical address of the page of file `n` that holds byte `off`. The pointer stays valid for the whole system
+/// call: pages are only dropped by fs_trim. `write` marks it modified and makes room for it on disk.
+fn page_of(mut k: Kernel, mut ram: [u8], n: u64, off: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
+    let nd = k.nodes[n]
+    if nd.flags & FIXED != 0 {
+        if write { fail Errno { e: EROFS } }
+        return nd.base + (off & ADDR)
+    }
+    if off >= FMAX { fail Errno { e: EFBIG } }
+    if nd.base == 0 { k.nodes[n].base = frame(mut k.f, mut ram)? }
+    let at = pte_at(mut k.f, mut ram, k.nodes[n].base, off, 21, true)?
+    let e = r64(ram, at)
+    if e == 0 {
+        let b = if nd.ino != 0 { bmap(mut k, mut ram, nd.ino, off / PAGE, false)? } else { 0 }
+        e = frame(mut k.f, mut ram)? | P | OWN
+        if b != 0 {
+            try { block_io(mut k, mut ram, b, e & ADDR, false)? }
+            catch { Errno { e: err } => { release(mut k.f, mut ram, e & ADDR); fail Errno { e: err } } }
+        }
+        wr(mut ram, at, e, 8)
+    }
+    if write && nd.ino != 0 && e & MOD == 0 {
+        let _ = bmap(mut k, mut ram, nd.ino, off / PAGE, true)?
+        wr(mut ram, at, e | MOD, 8)
+        k.nodes[n].flags = k.nodes[n].flags | DIRTY
+        k.fs.dirty = k.fs.dirty + 1
+    }
+    e & ADDR
+}
+
+/// Copy `m` bytes between file `n` at `pos` and physical `pa`.
+fn file_copy(mut k: Kernel, mut ram: [u8], n: u64, pos: u64, pa: u64, m: u64, out: bool) needs { Hw } fails { Errno } {
+    let i: u64 = 0
+    while i < m {
+        let o = (pos + i) & 4095
+        let c = std.num.min(m - i, PAGE - o)
+        let p = page_of(mut k, mut ram, n, pos + i, out)? + o
+        if out { std.slice.copy_within(mut ram, p, pa + i, c) } else { std.slice.copy_within(mut ram, pa + i, p, c) }
+        i = i + c
+    }
+}
+
+fn set_size(mut k: Kernel, mut ram: [u8], n: u64, size: u64) needs { Hw } fails { Errno } {
+    k.nodes[n].size = size
+    k.nodes[n].mtime = wall(k)
+    if k.nodes[n].ino != 0 {
+        let i = inode(mut k, mut ram, k.nodes[n].ino, true)?
+        wr(mut ram, i + 4, size, 4)
+        wr(mut ram, i + 16, wall(k), 4)
+    }
+}
+
+/// Cut or extend a file. Only the pages past the new end are dropped; an extension reads as zeros.
+fn truncate(mut k: Kernel, mut ram: [u8], n: u64, size: u64) needs { Hw } fails { Errno } {
+    let nd = k.nodes[n]
+    if nd.kind != REG { fail Errno { e: EINVAL } }
+    if nd.flags & FIXED != 0 { fail Errno { e: EROFS } }
+    if size > FMAX { fail Errno { e: EFBIG } }
+    if size < nd.size {
+        if size & 4095 != 0 {
+            let pa = page_of(mut k, mut ram, n, size, true)?
+            std.slice.fill(mut ram[pa + (size & 4095)..pa + PAGE], 0u8)
+        }
+        let first = (size + 4095) / PAGE
+        if nd.base != 0 {
+            for i in first..(nd.size + 4095) / PAGE {
+                let at = pte_at(mut k.f, mut ram, nd.base, i * PAGE, 21, false)?
+                if at < PAGE { continue }
+                let e = r64(ram, at)
+                if e != 0 { drop_ref(mut k.f, mut ram, e & ADDR); wr(mut ram, at, 0, 8) }
+            }
+        }
+        if nd.ino != 0 { cut_blocks(mut k, mut ram, nd.ino, first)? }
+    }
+    set_size(mut k, mut ram, n, size)?
+}
+
+/// Map `mem` bytes at `va` whose first `len` come from file `n` at `off`; the rest is lazy zero. Congruent pages
+/// alias the file (copy-on-write if writable, or truly shared with `shared`); others are copied.
+fn map_node(mut k: Kernel, mut ram: [u8], root: u64, va: u64, mem: u64, n: u64, off: u64, len: u64, bits: u64, shared: bool) needs { Hw } fails { Errno } {
+    remap(mut k.f, mut ram, root, va & ADDR, (va + mem + 4095) & ADDR, RESERVE, bits)?
+    let own_page = if k.nodes[n].flags & FIXED != 0 { 0 } else { OWN }
+    let i: u64 = 0
+    while i < len {
+        let a = va + i
+        let s = off + i
+        let m = std.num.min(len - i, PAGE - (a & 4095))
+        if (a ^ s) & 4095 != 0 { m = std.num.min(m, PAGE - (s & 4095)) }
+        let pa = page_of(mut k, mut ram, n, s, shared && bits & W != 0)?
+        let at = pte(mut k.f, mut ram, root, a, true)?
+        if (shared || bits & W == 0 || m == PAGE) && (a ^ s) & 4095 == 0 && r64(ram, at) & P == 0 {
+            if own_page != 0 { hold(mut k.f, mut ram, pa) }
+            wr(mut ram, at, pa | P | own_page | (if shared { bits | SHR } else if bits & W != 0 { bits ^ W | COW } else { bits }), 8)
+        } else {
+            let e = own(mut k.f, mut ram, at)?
+            std.slice.copy_within(mut ram, (e & ADDR) + (a & 4095), pa + (s & 4095), m)
+        }
+        i = i + m
+    }
+}
+
+/// Release a file's pages and, if it lives on disk, its blocks and inode.
+fn file_free(mut k: Kernel, mut ram: [u8], n: u64) needs { Hw } {
+    let nd = k.nodes[n]
+    if nd.flags & FIXED == 0 && nd.base != 0 { drop_tree(mut k.f, mut ram, nd.base, 2) }
+    k.nodes[n].kind = 0
+    k.nodes[n].base = 0
+    if nd.ino != 0 { free_inode(mut k, mut ram, nd.ino, nd.kind == DIR) ?? () }
+}
+
+/// Write modified pages of every file, then the metadata. The superblock says "not clean" while this runs, so
+/// an interruption is visible to fsck; afterwards the disk is consistent and marked clean.
+fn fs_sync(mut k: Kernel, mut ram: [u8]) needs { Hw } fails { Errno } {
+    if k.fs.on == 0 || k.fs.dirty == 0 { return }
+    fs_state(mut k, mut ram, 0)?
+    let left: u64 = 0 // shared mappings that may change again
+    for n in 0..NNODE {
+        let nd = k.nodes[n]
+        if nd.kind != REG || nd.ino == 0 || nd.flags & DIRTY == 0 { continue }
+        let kept = flush_tree(mut k, mut ram, nd.base, 21, 0, nd.ino)?
+        if kept { left = 1 } else { k.nodes[n].flags = nd.flags ^ DIRTY }
+    }
+    let _ = flush_tree(mut k, mut ram, k.fs.tree, 30, 0, 0)?
+    disk_flush(mut k, mut ram)?
+    fs_state(mut k, mut ram, 1)?
+    disk_flush(mut k, mut ram)?
+    k.fs.dirty = left
+}
+
+/// Write the MOD pages under table `t`; `ino` 0 means the page index is the block number. A page that is mapped
+/// shared stays MOD, because user mode may still change it; returns whether any did.
+fn flush_tree(mut k: Kernel, mut ram: [u8], t: u64, s: u64, at: u64, ino: u64) -> bool needs { Hw } fails { Errno } {
+    let kept = false
+    for i in 0..512u64 {
+        let e = r64(ram, t + i * 8)
+        if e == 0 { continue }
+        let off = at + (i << s)
+        if s > 12 { if flush_tree(mut k, mut ram, e & ADDR, s - 9, off, ino)? { kept = true }; continue }
+        if e & MOD == 0 { continue }
+        let b = if ino == 0 { off / PAGE } else { bmap(mut k, mut ram, ino, off / PAGE, false)? }
+        if b != 0 { block_io(mut k, mut ram, b, e & ADDR, true)? }
+        if ino != 0 && refs(k.f, ram, e & ADDR) > 1 { kept = true } else { wr(mut ram, t + i * 8, e ^ MOD, 8) }
+    }
+    kept
+}
+
+/// Between system calls: write back every few seconds, and when memory runs low drop every page that can be
+/// read again.
+fn fs_trim(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    if k.fs.on == 0 || k.fs.dirty == 0 && (k.f.total - k.f.used) * 8 > k.f.total { return }
+    if (k.f.total - k.f.used) * 8 > k.f.total && k.fs.dirty < 1 << 16 {
+        let t = now(k)
+        if k.fs.next == 0 { k.fs.next = t + 5_000 * MS }
+        if t < k.fs.next { return }
+    }
+    k.fs.next = 0
+    if (try fs_sync(mut k, mut ram)) is .Err(_) { puts(b"disk: sync failed\n"); k.fs.next = now(k) + 5_000 * MS; return }
+    if (k.f.total - k.f.used) * 8 > k.f.total { return }
+    for n in 0..NNODE {
+        if k.nodes[n].kind == REG && k.nodes[n].ino != 0 && k.nodes[n].base != 0 { drop_clean(mut k, mut ram, k.nodes[n].base, 21) }
+    }
+    drop_clean(mut k, mut ram, k.fs.tree, 30)
+}
+
+fn drop_clean(mut k: Kernel, mut ram: [u8], t: u64, s: u64) {
+    for i in 0..512u64 {
+        let e = r64(ram, t + i * 8)
+        if e == 0 { continue }
+        if s > 12 { drop_clean(mut k, mut ram, e & ADDR, s - 9); continue }
+        if e & MOD == 0 && refs(k.f, ram, e & ADDR) == 1 { release(mut k.f, mut ram, e & ADDR); wr(mut ram, t + i * 8, 0, 8) }
+    }
+}
+
+/// mknode(), making room when the table is full by forgetting a directory that can be read again. `keep` is the
+/// directory being worked in.
+fn node_new(mut k: Kernel, mut ram: [u8], keep: u64, dir: u64, name: [u8], kind: u64, base: u64, size: u64) -> u64 fails { Errno } {
+    if (try mknode(mut k.nodes, dir, name, kind, base, size)) is .Ok(n) { return n }
+    for d in 1..NNODE {
+        let nd = k.nodes[d]
+        if d == keep || nd.kind != DIR || nd.ino == 0 || nd.flags & LOADED == 0 || !idle_dir(k, d, keep) { continue }
+        for c in 1..NNODE {
+            if k.nodes[c].kind == 0 || k.nodes[c].parent != d { continue }
+            if k.nodes[c].kind == REG && k.nodes[c].base != 0 { drop_tree(mut k.f, mut ram, k.nodes[c].base, 2) }
+            k.nodes[c].kind = 0
+        }
+        k.nodes[d].flags = nd.flags ^ LOADED
+    }
+    mknode(mut k.nodes, dir, name, kind, base, size)?
+}
+
+/// Is nothing below directory `d` open, modified, loaded or anyone's working directory?
+fn idle_dir(k: Kernel, d: u64, keep: u64) -> bool {
+    for c in 1..NNODE {
+        if k.nodes[c].kind == 0 || k.nodes[c].parent != d { continue }
+        if c == keep || c == k.fs.pin || k.nodes[c].flags & (DIRTY | (if k.nodes[c].kind == DIR { LOADED } else { 0 })) != 0 || node_open(k, c) { return false }
+        for i in 0..NPROC { if k.procs[i].state == RUN && k.procs[i].cwd == c { return false } }
+    }
+    true
+}

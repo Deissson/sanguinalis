@@ -62,17 +62,10 @@ test "write xor execute is enforced" {
     assert prot_bits(3)? & NX != 0 && prot_bits(0)? & U == 0
 }
 
-test "map_file shares read-only pages, copies writable ones and zero-fills bss" {
-    let ram = t_ram()
-    let f = t_frames(mut ram)?
-    let root = frame(mut f, mut ram)?
-    let file = bump(mut f, 2)?
-    for i in 0..8192u64 { ram[file + i] = 0x5a }
-    map_file(mut f, mut ram, root, 0x200010, 0x1800, file + 0x10, 0x1800, prot_bits(5)?, true)?
-    assert user_pa(mut f, mut ram, root, 0x201000, false)? == file + 0x1000
-    map_file(mut f, mut ram, root, 0x300010, 0x2000, file + 0x10, 0x20, prot_bits(3)?, true)?
-    let pa = user_pa(mut f, mut ram, root, 0x300010, true)?
-    assert pa != file + 0x10 && ram[pa] == 0x5a && ram[pa + 0x1f] == 0x5a && ram[pa + 0x20] == 0 && ram[pa - 1] == 0
+/// Map file page `file`, which nobody counts, at `va`.
+fn t_file(mut f: Frames, mut ram: Vec<u8>, root: u64, va: u64, file: u64, bits: u64) fails { Errno } {
+    let at = pte(mut f, mut ram, root, va, true)?
+    wr(mut ram, at, file | P | bits, 8)
 }
 
 test "fork is copy-on-write, shares what must stay shared, and drop_tree returns every frame" {
@@ -81,7 +74,7 @@ test "fork is copy-on-write, shares what must stay shared, and drop_tree returns
     let file = bump(mut f, 1)?
     let start = f.used
     let root = frame(mut f, mut ram)?
-    map_file(mut f, mut ram, root, 0x200000, 4096, file, 4096, prot_bits(1)?, true)?
+    t_file(mut f, mut ram, root, 0x200000, file, prot_bits(1)?)?
     remap(mut f, mut ram, root, 0x400000, 0x401000, RESERVE, prot_bits(3)?)?
     let shm = frame(mut f, mut ram)?
     map_phys(mut f, mut ram, root, 0x500000, 4096, shm, prot_bits(3)? | OWN)?
@@ -110,7 +103,7 @@ test "writable file mappings copy on write and leave the file alone" {
     let root = frame(mut f, mut ram)?
     let file = bump(mut f, 1)?
     ram[file] = 7
-    map_file(mut f, mut ram, root, 0x200000, 4096, file, 4096, prot_bits(3)?, true)?
+    t_file(mut f, mut ram, root, 0x200000, file, prot_bits(3)? ^ W | COW)?
     assert user_pa(mut f, mut ram, root, 0x200000, false)? == file
     let pa = user_pa(mut f, mut ram, root, 0x200000, true)?
     assert pa != file && ram[pa] == 7 && f.flush == 1
@@ -131,7 +124,7 @@ test "mprotect to writable un-shares a file page" {
     let f = t_frames(mut ram)?
     let root = frame(mut f, mut ram)?
     let file = bump(mut f, 1)?
-    map_file(mut f, mut ram, root, 0x200000, 4096, file, 4096, prot_bits(1)?, true)?
+    t_file(mut f, mut ram, root, 0x200000, file, prot_bits(1)?)?
     remap(mut f, mut ram, root, 0x200000, 0x201000, PROTECT, prot_bits(3)?)?
     assert user_pa(mut f, mut ram, root, 0x200000, true)? != file
 }

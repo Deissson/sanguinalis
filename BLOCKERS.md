@@ -31,8 +31,14 @@ The IR rewriting depends on the exact 0.0.25 output. `scripts/setup.sh` pins tha
 2. x2APIC mode is implemented but QEMU 8.2's software CPU does not offer it, so only the xAPIC path has run.
 3. One CPU runs. The other cores are counted from the MADT and left stopped.
 4. No Meltdown or Spectre mitigations: user processes share page tables with the kernel's map of all RAM, and Coffee Lake CPUs are affected by Meltdown. Do not run untrusted code. SMEP, SMAP, UMIP and W^X are on when the CPU has them.
-5. No wall clock: every clock counts from boot.
+5. The date comes from the UEFI firmware at boot. Under direct QEMU boot it is unknown, and continues from the last write to `/data`.
 6. A kernel panic is only visible on the serial console.
+
+## Storage gaps
+
+- USB devices behind a hub are not found, 4Kn disks are refused, and only NVMe namespace 1 is used.
+- Files stop at 1 GiB; the table of known files and directories holds 1024, so one directory with more entries than that cannot be opened. Names over 57 bytes are not shown.
+- There is no journal: after a power cut run `e2fsck` on the data partition.
 
 ## Not verified
 

@@ -1,0 +1,248 @@
+/// USB: one xHCI controller, devices on its root ports (no external hubs), and bulk-only mass storage.
+namespace kernel
+
+const NUSB: u64 = 12
+
+/// A transfer ring in one frame: 255 TRBs and a link back.
+@derive(Copy) @repr(C) struct Ring { pa: u64, i: u64, cycle: u64 }
+
+/// `kind` of an endpoint: 1 bulk in, 2 bulk out, 3 keyboard, 4 mouse, 5 other HID. `dci` is its context index.
+@derive(Copy) @repr(C) struct Ep { kind: u64, dci: u64, mps: u64, interval: u64, burst: u64, r: Ring, buf: u64, len: u64, iface: u64, last: u64 }
+
+@derive(Copy) @repr(C) struct Usb {
+    slot: u64    // 0: free
+    port: u64
+    speed: u64
+    input: u64   // input context frame, then used for control data
+    out: u64
+    done: u64    // completion code of the last awaited transfer, 0 while pending
+    left: u64    // bytes it did not move
+    tag: u64
+    msc: u64
+    ep: [Ep; 4]  // 0 is the control endpoint
+}
+
+@repr(C) struct Xhc {
+    at: u64      // operational registers, doorbells, interrupter 0; 0 when there is no controller
+    bell: u64
+    rt: u64
+    ctx: u64     // context size
+    dcbaa: u64
+    ports: u64
+    cmd: Ring
+    ev: Ring
+    code: u64    // last command: completion code (0 while pending) and slot
+    slot: u64
+    changed: u64 // a port changed since the last look
+    bad: u64     // ports whose device did not work: left alone until it is unplugged
+    usb: [Usb; 12]
+}
+fn no_usb() -> Usb {
+    let r = Ring { pa: 0, i: 0, cycle: 1 }
+    let e = Ep { kind: 0, dci: 0, mps: 0, interval: 0, burst: 0, r, buf: 0, len: 0, iface: 0, last: 0 }
+    Usb { slot: 0, port: 0, speed: 0, input: 0, out: 0, done: 0, left: 0, tag: 0, msc: 0, ep: [e; 4] }
+}
+fn no_xhc() -> Xhc {
+    let r = Ring { pa: 0, i: 0, cycle: 1 }
+    Xhc { at: 0, bell: 0, rt: 0, ctx: 0, dcbaa: 0, ports: 0, cmd: r, ev: r, code: 0, slot: 0, changed: 0, bad: 0, usb: [no_usb(); 12] }
+}
+
+fn ring(mut k: Kernel, mut ram: [u8]) -> Ring fails { Errno } {
+    let pa = frame(mut k.f, mut ram)?
+    wr(mut ram, pa + 4080, pa, 8)
+    Ring { pa, i: 0, cycle: 1 }
+}
+
+/// Queue one TRB; `ctl` carries the type (bits 10..15) and flags, the cycle bit is added here.
+fn trb(mut ram: [u8], mut r: Ring, p: u64, status: u64, ctl: u64) {
+    let at = r.pa + r.i * 16
+    wr(mut ram, at, p, 8)
+    wr(mut ram, at + 8, status, 4)
+    wr(mut ram, at + 12, ctl | r.cycle, 4)
+    r.i = r.i + 1
+    if r.i == 255 {
+        wr(mut ram, r.pa + 4092, 6 << 10 | 2 | r.cycle, 4) // link, toggle cycle
+        r.i = 0
+        r.cycle = r.cycle ^ 1
+    }
+}
+
+fn bell(mut k: Kernel, mut ram: [u8], slot: u64, dci: u64) needs { Hw } {
+    Hw.sync(mut ram)
+    Hw.mmio_w(k.xhc.bell + slot * 4, 4, dci)
+}
+
+fn wait_reg(k: Kernel, at: u64, mask: u64, want: u64, ms: u64) needs { Hw } fails { Errno } {
+    let t = now(k)
+    while Hw.mmio_r(at, 4) & mask != want { if late(k, t, ms * MS) { fail Errno { e: EIO } } }
+}
+
+fn w64(at: u64, v: u64) needs { Hw } { Hw.mmio_w(at, 4, v & 0xffff_ffff); Hw.mmio_w(at + 4, 4, v >> 32) }
+
+fn xhci_open(mut k: Kernel, mut ram: [u8], d: Pci) needs { Hw } fails { Errno } {
+    if k.xhc.at != 0 { return }
+    pci_enable(mut k, mut ram, d)?
+    let c = mmio_map(mut k, mut ram, bar(d, 0), 0x10000, 0)?
+    let op = c + Hw.mmio_r(c, 1)
+    let p1 = Hw.mmio_r(c + 4, 4)
+    let p2 = Hw.mmio_r(c + 8, 4)
+    let cc = Hw.mmio_r(c + 16, 4)
+    let x = c + (cc >> 16) * 4 // extended capabilities: take the controller from the firmware
+    while cc >> 16 != 0 {
+        let v = Hw.mmio_r(x, 4)
+        if v & 255 == 1 {
+            Hw.mmio_w(x, 4, v | 1 << 24)
+            try { wait_reg(k, x, 1 << 16, 0, 1000)? } catch { _ => Hw.mmio_w(x, 4, 1 << 24) }
+            Hw.mmio_w(x + 4, 4, 0xe000_0000) // no SMIs
+        }
+        if v >> 8 & 255 == 0 { break }
+        x = x + (v >> 8 & 255) * 4
+    }
+    Hw.mmio_w(op, 4, 0)
+    wait_reg(k, op + 4, 1, 1, 100)?
+    Hw.mmio_w(op, 4, 2)
+    wait_reg(k, op, 2, 0, 1000)?
+    wait_reg(k, op + 4, 0x800, 0, 1000)?
+    k.xhc.ctx = if cc & 4 != 0 { 64 } else { 32 }
+    k.xhc.ports = p1 >> 24
+    k.xhc.bell = c + (Hw.mmio_r(c + 20, 4) & 0xffff_fffc)
+    k.xhc.rt = c + (Hw.mmio_r(c + 24, 4) & 0xffff_ffe0) + 32
+    k.xhc.dcbaa = frame(mut k.f, mut ram)?
+    let pads = (p2 >> 21 & 31) << 5 | p2 >> 27
+    if pads != 0 {
+        let list = frame(mut k.f, mut ram)?
+        for i in 0..std.num.min(pads, 512) { let pa = frame(mut k.f, mut ram)?; wr(mut ram, list + i * 8, pa, 8) }
+        wr(mut ram, k.xhc.dcbaa, list, 8)
+    }
+    k.xhc.cmd = ring(mut k, mut ram)?
+    k.xhc.ev = Ring { pa: frame(mut k.f, mut ram)?, i: 0, cycle: 1 }
+    // the segment table sits in the unused tail of the pointer array (at most 256 slots)
+    let seg = k.xhc.dcbaa + 2112
+    wr(mut ram, seg, k.xhc.ev.pa, 8)
+    wr(mut ram, seg + 8, 256, 8)
+    Hw.sync(mut ram)
+    Hw.mmio_w(op + 56, 4, std.num.min(p1 & 255, 255))
+    w64(op + 48, k.xhc.dcbaa)
+    w64(op + 24, k.xhc.cmd.pa | 1)
+    Hw.mmio_w(k.xhc.rt + 8, 4, 1)
+    w64(k.xhc.rt + 24, k.xhc.ev.pa)
+    w64(k.xhc.rt + 16, seg)
+    Hw.mmio_w(k.xhc.rt + 4, 4, 0)
+    Hw.mmio_w(k.xhc.rt, 4, 3)
+    Hw.mmio_w(op, 4, 5) // run, interrupts on
+    k.xhc.at = op
+    for p in 0..k.xhc.ports { Hw.mmio_w(op + 0x400 + p * 16, 4, 0x200) } // port power
+    delay(k, 100 * MS) // connections debounce
+    usb_ports(mut k, mut ram)
+}
+
+/// Consume every event the controller has posted.
+fn xhci_events(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    if k.xhc.at == 0 { return }
+    let any = false
+    while true {
+        Hw.sync(mut ram)
+        let at = k.xhc.ev.pa + k.xhc.ev.i * 16
+        let ctl = r32(ram, at + 12)
+        if ctl & 1 != k.xhc.ev.cycle { break }
+        any = true
+        let status = r32(ram, at + 8)
+        match ctl >> 10 & 63 {
+            32 => usb_done(mut k, mut ram, ctl >> 24, ctl >> 16 & 31, status >> 24, status & 0xff_ffff),
+            33 => { k.xhc.code = status >> 24; k.xhc.slot = ctl >> 24 }
+            34 => k.xhc.changed = 1,
+            _ => {}
+        }
+        k.xhc.ev.i = (k.xhc.ev.i + 1) % 256
+        if k.xhc.ev.i == 0 { k.xhc.ev.cycle = k.xhc.ev.cycle ^ 1 }
+    }
+    if any {
+        w64(k.xhc.rt + 24, k.xhc.ev.pa + k.xhc.ev.i * 16 | 8)
+        Hw.mmio_w(k.xhc.rt, 4, 3)
+    }
+}
+
+/// A transfer on (slot, dci) finished.
+fn usb_done(mut k: Kernel, mut ram: [u8], slot: u64, dci: u64, code: u64, left: u64) needs { Hw } {
+    for u in 0..NUSB {
+        if k.xhc.usb[u].slot != slot { continue }
+        for e in 1..4u64 {
+            let ep = k.xhc.usb[u].ep[e]
+            if ep.dci != dci || ep.kind < 3 { continue }
+            if code == 1 || code == 13 {
+                if CONFIG_XHCI_HID { hid_report(mut k, ram, ep, ep.len - std.num.min(left, ep.len)) }
+                hid_arm(mut k, mut ram, u, e)
+            }
+            return
+        }
+        k.xhc.usb[u].done = code
+        k.xhc.usb[u].left = left
+    }
+}
+
+/// Run one command; returns the slot it names.
+fn xhci_cmd(mut k: Kernel, mut ram: [u8], p: u64, ctl: u64) -> u64 needs { Hw } fails { Errno } {
+    k.xhc.code = 0
+    trb(mut ram, mut k.xhc.cmd, p, 0, ctl)
+    bell(mut k, mut ram, 0, 0)
+    let t = now(k)
+    while k.xhc.code == 0 { xhci_events(mut k, mut ram); if late(k, t, 1000 * MS) { fail Errno { e: EIO } } }
+    if k.xhc.code != 1 { fail Errno { e: EIO } }
+    k.xhc.slot
+}
+
+/// Wait for the transfer just queued on endpoint `e`. A stall is cleared so the endpoint stays usable.
+fn usb_wait(mut k: Kernel, mut ram: [u8], u: u64, e: u64, ms: u64) needs { Hw } fails { Errno } {
+    k.xhc.usb[u].done = 0
+    let ep = k.xhc.usb[u].ep[e]
+    let slot = k.xhc.usb[u].slot
+    bell(mut k, mut ram, slot, ep.dci)
+    let t = now(k)
+    while k.xhc.usb[u].done == 0 { xhci_events(mut k, mut ram); if late(k, t, ms * MS) { fail Errno { e: EIO } } }
+    let code = k.xhc.usb[u].done
+    if code == 1 || code == 13 { return }
+    if code == 6 || code == 4 { // stall, transaction error: reset the endpoint and skip to our next TRB
+        let _ = xhci_cmd(mut k, mut ram, 0, 14 << 10 | ep.dci << 16 | slot << 24)?
+        let r = k.xhc.usb[u].ep[e].r
+        let _ = xhci_cmd(mut k, mut ram, r.pa + r.i * 16 | r.cycle, 16 << 10 | ep.dci << 16 | slot << 24)?
+        if e != 0 { let _ = usb_ctl(mut k, mut ram, u, 0x02, 1, 0, ep.dci / 2 | (ep.dci & 1) << 7, 0)? }
+    }
+    fail Errno { e: EIO }
+}
+
+/// Control transfer; data (at most one page) goes through the device's `input` frame.
+fn usb_ctl(mut k: Kernel, mut ram: [u8], u: u64, kind: u64, req: u64, val: u64, idx: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
+    let buf = k.xhc.usb[u].input
+    let dir = kind >> 7
+    trb(mut ram, mut k.xhc.usb[u].ep[0].r, kind | req << 8 | val << 16 | idx << 32 | len << 48, 8,
+        2 << 10 | 0x40 | (if len == 0 { 0 } else { (2 + dir) << 16 }))
+    if len != 0 { trb(mut ram, mut k.xhc.usb[u].ep[0].r, buf, len, 3 << 10 | dir << 16) }
+    trb(mut ram, mut k.xhc.usb[u].ep[0].r, 0, 0, 4 << 10 | 0x20 | (if len != 0 { dir ^ 1 } else { 1 }) << 16)
+    usb_wait(mut k, mut ram, u, 0, 1000)?
+    buf
+}
+
+/// Attach what is newly connected, forget what is gone.
+fn usb_ports(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    k.xhc.changed = 0
+    for p in 1..k.xhc.ports + 1 {
+        let at = k.xhc.at + 0x400 + (p - 1) * 16
+        let sc = Hw.mmio_r(at, 4)
+        Hw.mmio_w(at, 4, sc & 0x0e00_c3e0 | sc & 0x00fe_0000) // acknowledge changes
+        let u: u64 = NUSB
+        for i in 0..NUSB { if k.xhc.usb[i].slot != 0 && k.xhc.usb[i].port == p { u = i } }
+        if sc & 1 == 0 {
+            k.xhc.bad = k.xhc.bad & (1 << (p % 64) ^ std.u64.MAX)
+            if u != NUSB { usb_gone(mut k, mut ram, u) }
+        } else if u == NUSB && k.xhc.bad >> (p % 64) & 1 == 0 {
+            try { usb_attach(mut k, mut ram, p, at)? } catch { Errno { e } => {
+                k.xhc.bad = k.xhc.bad | 1 << (p % 64)
+                puts(b"usb: port ")
+                num(p, 10)
+                puts(b" error ")
+                num(e, 10)
+                puts(b"\n")
+            } }
+        }
+    }
+}

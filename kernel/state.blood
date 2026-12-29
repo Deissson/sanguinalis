@@ -4,7 +4,7 @@ namespace kernel
 const NPROC: u64 = 32
 const NFD: u64 = 32
 const NFILE: u64 = 128
-const NNODE: u64 = 256
+const NNODE: u64 = 1024
 
 // Trap-frame word indexes (boot.S push order).
 const RBP: u64 = 4
@@ -67,15 +67,15 @@ fn me(k: Kernel) -> u64 { k.procs[k.cur].lead }
 @derive(Copy) @repr(C) struct File { refs: u64, node: u64, mode: u64, pos: u64 }
 
 /// ramfs/devfs/pipe inode. `kind` is a dirent d_type (0 = free).
-/// Regular file: contents at physical `base`; `cap == 0` means it still aliases the boot image.
+/// Regular file: see cache.blood for `base` and `flags`; `ino` is its ext2 inode, 0 when it lives in RAM.
 /// Device: `base` selects null/zero/random/console. Pipe: ring page `base`, `size` written, `cap` read.
-@derive(Copy) @repr(C) struct Node { kind: u64, parent: u64, base: u64, size: u64, cap: u64, len: u64, name: [u8; 64] }
+@derive(Copy) @repr(C) struct Node { kind: u64, parent: u64, base: u64, size: u64, cap: u64, ino: u64, flags: u64, mtime: u64, len: u64, name: [u8; 64] }
 
 @repr(C) struct Kernel {
     tf: [u64; 22]
     procs: [Proc; 32]
     files: [File; 128]
-    nodes: [Node; 256]
+    nodes: [Node; 1024]
     ttys: [Tty; 5]
     f: Frames
     cur: u64
@@ -98,6 +98,15 @@ fn me(k: Kernel) -> u64 { k.procs[k.cur].lead }
     fb: Fb
     npci: u64
     pci: [Pci; 40]
+    epoch: u64   // Unix time at boot, 0 if unknown
+    fs: Fs
+    ndisk: u64
+    disks: [Disk; 4]
+    nvio: u64
+    vio: [Vio; 8]
+    nvme: Nvme
+    xhc: Xhc
+    keys: u64
 }
 const PATH: u64 = 3072
 const ARGS: u64 = 65536

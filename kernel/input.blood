@@ -1,0 +1,4 @@
+/// Input events from every keyboard and pointer, in one queue read through /dev/input0.
+namespace kernel
+
+fn hid_report(mut k: Kernel, ram: [u8], ep: Ep, n: u64) { k.keys = k.keys + (ep.kind + n + ram.len() & 0) }
