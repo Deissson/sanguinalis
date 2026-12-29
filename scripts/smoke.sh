@@ -55,5 +55,11 @@ CPU=max case_ freebsd sh-cpumax 5 "$FRC" $F/static/sh /etc/rc.freebsd
 MEM=32 case_ freebsd sh-32m 5 "$FRC" $F/static/sh /etc/rc.freebsd
 MEM=1024 case_ freebsd sh-1g 5 "$FRC" $F/static/sh /etc/rc.freebsd
 wait
-{ for n in $list; do cat "$O/$n.res"; done; [ -n "$only" ] && [ "$only" != disk ] || "$R/scripts/disk_test.sh"; } | tee "$O/summary.txt"
+# whole-machine tests with their own scripts, side by side
+more=
+extra() { case ${only:-$1} in "$1") more="$more $O/$1.sum"; shift; "$@" >"${more##* }" 2>&1 & ;; esac; }
+extra disk "$R/scripts/disk_test.sh"
+extra input python3 "$R/scripts/input_test.py"
+wait
+{ for n in $list; do cat "$O/$n.res"; done; [ -z "$more" ] || cat $more; } | tee "$O/summary.txt"
 ! grep -q ^FAIL "$O/summary.txt"

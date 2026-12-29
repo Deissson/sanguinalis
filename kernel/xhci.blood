@@ -7,7 +7,7 @@ const NUSB: u64 = 12
 @derive(Copy) @repr(C) struct Ring { pa: u64, i: u64, cycle: u64 }
 
 /// `kind` of an endpoint: 1 bulk in, 2 bulk out, 3 keyboard, 4 mouse, 5 other HID. `dci` is its context index.
-@derive(Copy) @repr(C) struct Ep { kind: u64, dci: u64, mps: u64, interval: u64, burst: u64, r: Ring, buf: u64, len: u64, iface: u64, last: u64 }
+@derive(Copy) @repr(C) struct Ep { kind: u64, dci: u64, mps: u64, interval: u64, burst: u64, r: Ring, buf: u64, len: u64, iface: u64, last: u64, rdesc: u64, hid: Hid }
 
 @derive(Copy) @repr(C) struct Usb {
     slot: u64    // 0: free
@@ -39,7 +39,7 @@ const NUSB: u64 = 12
 }
 fn no_usb() -> Usb {
     let r = Ring { pa: 0, i: 0, cycle: 1 }
-    let e = Ep { kind: 0, dci: 0, mps: 0, interval: 0, burst: 0, r, buf: 0, len: 0, iface: 0, last: 0 }
+    let e = Ep { kind: 0, dci: 0, mps: 0, interval: 0, burst: 0, r, buf: 0, len: 0, iface: 0, last: 0, rdesc: 0, hid: hid_boot() }
     Usb { slot: 0, port: 0, speed: 0, input: 0, out: 0, done: 0, left: 0, tag: 0, msc: 0, ep: [e; 4] }
 }
 fn no_xhc() -> Xhc {
@@ -170,7 +170,7 @@ fn usb_done(mut k: Kernel, mut ram: [u8], slot: u64, dci: u64, code: u64, left: 
             let ep = k.xhc.usb[u].ep[e]
             if ep.dci != dci || ep.kind < 3 { continue }
             if code == 1 || code == 13 {
-                if CONFIG_XHCI_HID { hid_report(mut k, ram, ep, ep.len - std.num.min(left, ep.len)) }
+                if CONFIG_XHCI_HID { hid_report(mut k, ram, u, e, ep.len - std.num.min(left, ep.len)) }
                 hid_arm(mut k, mut ram, u, e)
             }
             return

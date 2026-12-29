@@ -1,0 +1,39 @@
+/// HID report descriptors and reports.
+namespace kernel
+
+/// A mouse with report id 2: five buttons, padding, 12-bit X and Y, 8-bit wheel.
+const MOUSE: [u8; 65] = [
+    0x05, 1, 0x09, 2, 0xa1, 1, 0x85, 2, 0x09, 1, 0xa1, 0, 0x05, 9, 0x19, 1, 0x29, 5, 0x15, 0, 0x25, 1, 0x95, 5, 0x75, 1, 0x81, 2,
+    0x95, 1, 0x75, 3, 0x81, 1, 0x05, 1, 0x09, 0x30, 0x09, 0x31, 0x16, 1, 0xf8, 0x26, 0xff, 7, 0x75, 12, 0x95, 2, 0x81, 6,
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 8, 0x95, 1, 0x81, 6, 0xc0,
+]
+
+test "hid: a report descriptor gives the field layout" {
+    let h = hid_parse(MOUSE, 0, 65)
+    assert h.id == 2 && h.max == 0 && h.btn == 8 | 5 << 16 && h.x == 16 | 12 << 16 && h.y == 28 | 12 << 16 && h.wheel == 40 | 8 << 16
+    let rep = [2u8, 1, 0xfe, 0x5f, 0, 0xff] // left, x -2, y 5, wheel -1
+    assert hid_field(rep, 0, 6, h.btn, false) == 1
+    assert hid_field(rep, 0, 6, h.x, true).to_i32() == -2 && hid_field(rep, 0, 6, h.y, true) == 5
+    assert hid_field(rep, 0, 6, h.wheel, true) == std.u64.MAX && hid_field(rep, 0, 5, h.wheel, true) == 0
+}
+
+test "hid: any descriptor and report are safe" (seed: u64) {
+    let s = seed + 1
+    for _ in 0..500u64 {
+        let d = MOUSE
+        for _ in 0..t_pick(mut s, 12) { d[t_pick(mut s, 65)] = t_pick(mut s, 256).to_u8() }
+        let h = hid_parse(d, 0, t_pick(mut s, 66))
+        for f in [h.btn, h.x, h.y, h.wheel] { let _ = hid_field(d, 0, t_pick(mut s, 66), f, true) }
+    }
+}
+
+test "keyboard reports become press and release events" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        keys(mut k, 0, 0x0504_0002) // shift, a, b
+        keys(mut k, 0x0504_0002, 0x0005_0000)
+        assert k.input.w == 5
+        let want: [u64; 5] = [0x1_e101, 0x1_0401, 0x1_0501, 0xe101, 0x0401]
+        for i in 0..5u64 { assert k.input.ev[i] & 0xffff_ffff == want[i] }
+    }
+}

@@ -106,7 +106,7 @@ fn me(k: Kernel) -> u64 { k.procs[k.cur].lead }
     vio: [Vio; 8]
     nvme: Nvme
     xhc: Xhc
-    keys: u64
+    input: Input
 }
 const PATH: u64 = 3072
 const ARGS: u64 = 65536

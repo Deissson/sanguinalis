@@ -4,6 +4,8 @@
 set -eu
 . "$(dirname "$0")/env.sh"
 mkdir -p "$R/build"
+# modern hardware only: no PS/2 controller (0x60, 0x64), ISA/ATA (0x1f0, 0x170) or CMOS (0x70) ports
+if grep -nE 'port_(in|out)\(0x(6[04]|1f[0-7]|17[0-7]|7[01])\b' "$R"/kernel/*.blood; then exit 1; fi
 one() {
 	D=$R/build/test-$1/kernel
 	CONFIG_MEMDISK=1 SANGUINALIS_COMPAT_FREEBSD=$1 "$R/scripts/config.sh" "$D"

@@ -78,6 +78,10 @@ enum { ECHO = 8, ISIG = 0x80, ICANON = 0x100 };
 enum { RB_AUTOBOOT, RB_POWEROFF };
 int reboot(int);
 
+/* input: read whole events from /dev/input0 */
+enum { EV_KEY = 1, EV_BUTTON, EV_REL, EV_ABS, EV_WHEEL }; /* key code: USB HID usage; x: 1 down, 0 up; EV_ABS: 0..32767 */
+struct input_event { uint8_t type, code; int16_t x, y; uint16_t ms; };
+
 /* memory */
 enum { PROT_NONE, PROT_READ, PROT_WRITE, PROT_EXEC = 4 };
 enum { MAP_SHARED = 1, MAP_PRIVATE, MAP_FIXED = 0x10, MAP_ANON = 0x1000 };

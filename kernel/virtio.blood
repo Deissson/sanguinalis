@@ -7,8 +7,8 @@ const VQN: u64 = 64 // descriptors per queue
 /// small headers.
 @derive(Copy) @repr(C) struct Vq { pa: u64, n: u64, bell: u64, seen: u64, free: u64 }
 
-@derive(Copy) @repr(C) struct Vio { kind: u64, common: u64, dev: u64, feat: u64, q: [Vq; 4] }
-fn no_vio() -> Vio { Vio { kind: 0, common: 0, dev: 0, feat: 0, q: [Vq { pa: 0, n: 0, bell: 0, seen: 0, free: 0 }; 4] } }
+@derive(Copy) @repr(C) struct Vio { kind: u64, common: u64, dev: u64, feat: u64, s: [u64; 4], q: [Vq; 4] }
+fn no_vio() -> Vio { Vio { kind: 0, common: 0, dev: 0, feat: 0, s: [0; 4], q: [Vq { pa: 0, n: 0, bell: 0, seen: 0, free: 0 }; 4] } }
 
 /// Bring a device to DRIVER_OK with the features in `want` (bit numbers below 32) and up to 4 queues.
 fn virtio_open(mut k: Kernel, mut ram: [u8], d: Pci, want: u64) -> Vio needs { Hw } fails { Errno } {
@@ -92,13 +92,17 @@ fn virtio_probe(mut k: Kernel, mut ram: [u8], d: Pci) needs { Hw } fails { Errno
     let kind = if id >= 0x1040 { id - 0x1040 } else { match id { 0x1000 => 1, 0x1001 => 2, _ => 0 } }
     let slot = k.nvio
     if slot == 8 { return }
-    if CONFIG_VIRTIO_BLK && kind == 2 {
-        let v = virtio_open(mut k, mut ram, d, 1 << 9)?
-        v.kind = kind
-        k.vio[slot] = v
-        k.nvio = slot + 1
-        disk_add(mut k, mut ram, VIRTIO, slot, Hw.mmio_r(v.dev, 4) | Hw.mmio_r(v.dev + 4, 4) << 32)
-    }
+    if !(CONFIG_VIRTIO_BLK && kind == 2 || CONFIG_VIRTIO_INPUT && kind == 18) { return }
+    let v = virtio_open(mut k, mut ram, d, if kind == 2 { 1 << 9 } else { 0 })?
+    v.kind = kind
+    k.vio[slot] = v
+    k.nvio = slot + 1
+    if CONFIG_VIRTIO_BLK && kind == 2 { disk_add(mut k, mut ram, VIRTIO, slot, Hw.mmio_r(v.dev, 4) | Hw.mmio_r(v.dev + 4, 4) << 32) }
+    if CONFIG_VIRTIO_INPUT && kind == 18 { vinput_open(mut k, mut ram, slot) }
+}
+
+fn virtio_poll(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    for d in 0..k.nvio { if CONFIG_VIRTIO_INPUT && k.vio[d].kind == 18 { vinput_poll(mut k, mut ram, d) } }
 }
 
 /// `op` 0 read, 1 write, 4 flush.

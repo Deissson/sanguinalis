@@ -104,6 +104,7 @@ ENOSYS seen while running the programs below (none stopped them): 97 socket, 133
 | boot image, read-only; other files and directories in RAM | Implemented |
 | ext2 at `/data` (see DECISIONS 34) on virtio-blk, NVMe or USB storage | Implemented |
 | Terminals: line editing, echo, `^C`/`^\`/`^D`, raw mode; `/dev/tty`, `/dev/ptmx`, `/dev/pts/1`–`4` | Implemented |
+| `/dev/input0`: 8-byte events from USB HID and virtio-input | Implemented |
 | `/dev/console`, `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` (not cryptographic) | Implemented |
 | links, permissions, owners, setting times | ENOSYS or ignored |
 

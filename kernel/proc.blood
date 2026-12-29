@@ -132,6 +132,7 @@ fn poll_devices(mut k: Kernel, mut ram: [u8]) needs { Hw } {
         if c < 0 { break }
         tty_input(mut k, mut ram, 0, c.to_u8())
     }
+    virtio_poll(mut k, mut ram)
     if XHCI && k.xhc.at != 0 {
         xhci_events(mut k, mut ram)
         if k.xhc.changed != 0 { usb_ports(mut k, mut ram) }

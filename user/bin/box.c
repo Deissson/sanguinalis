@@ -120,6 +120,22 @@ static int cp(int c, char **v)
 	return 0;
 }
 static int synccmd(int c, char **v) { return sync() < 0 ? fail("sync") : 0; }
+/* events: print input events until Escape is released */
+static int events(int c, char **v)
+{
+	static const char *name[] = { "?", "key", "button", "rel", "abs", "wheel" };
+	struct input_event e;
+	int fd = open("/dev/input0", O_RDONLY);
+	if (fd < 0)
+		return fail("/dev/input0");
+	printf("events: ready\n");
+	while (read(fd, &e, sizeof e) == sizeof e) {
+		printf("%s %x %d %d\n", name[e.type < 6 ? e.type : 0], e.code, e.x, e.y);
+		if (e.type == EV_KEY && e.code == 0x29 && !e.x)
+			return 0;
+	}
+	return 1;
+}
 static int poweroff(int c, char **v) { return reboot(1) < 0 ? fail("poweroff") : 0; }
 static int rebootcmd(int c, char **v) { return reboot(0) < 0 ? fail("reboot") : 0; }
 static int cmp(int c, char **v)
@@ -147,7 +163,7 @@ static int falsecmd(int c, char **v) { return 1; }
 static const struct { const char *name; int (*fn)(int, char **); } tools[] = {
 	{ "echo", echo }, { "cat", cat }, { "ls", ls }, { "pwd", pwd }, { "uname", uname }, { "wc", wc }, { "kill", killcmd },
 	{ "mkdir", mkdircmd }, { "rm", rm }, { "mv", mv }, { "cp", cp }, { "sync", synccmd }, { "sleep", sleepcmd },
-	{ "true", truecmd }, { "false", falsecmd }, { "cmp", cmp },
+	{ "true", truecmd }, { "false", falsecmd }, { "cmp", cmp }, { "events", events },
 	{ "poweroff", poweroff }, { "reboot", rebootcmd },
 };
 

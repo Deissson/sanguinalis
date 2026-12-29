@@ -15,6 +15,7 @@ fn ready(k: Kernel, fi: u64) -> u64 {
         }
         return (if nd.size != nd.cap { POLLIN } else { 0 }) | (if has_end(k.files, n, 1) { 0 } else { POLLHUP })
     }
+    if nd.kind == CHR && nd.base == DEV_INPUT { return if k.input.r != k.input.w { POLLIN } else { 0 } }
     if nd.kind == CHR && nd.base >= DEV_PTM {
         let t = k.ttys[nd.base - DEV_PTM]
         let hup = t.used != 0 && !node_open(k, k.devs + DEV_TTY + nd.base - DEV_PTM)

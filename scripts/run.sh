@@ -1,6 +1,6 @@
 #!/bin/sh
 # scripts/run.sh [kernel command line]   (default: /bin/sh /etc/rc)
-# env: MEM MiB, CPU, LIMIT seconds, QEMU_ARGS; UEFI=1 boots through OVMF and Limine instead of `-kernel`;
+# env: MEM MiB, CPU, LIMIT seconds, MACHINE (more -machine options), QEMU_ARGS; UEFI=1 boots through OVMF and Limine instead of `-kernel`;
 # USB=image boots that whole-disk image the same way and lets the machine write to it.
 # Exit status is the init program's status (99 = kernel panic, 124 = timeout).
 set -u
@@ -19,7 +19,7 @@ fi
 export LD_LIBRARY_PATH=$QEMU_LIBS QEMU_MODULE_DIR=$T/qemu/usr/lib/x86_64-linux-gnu/qemu
 # shellcheck disable=SC2086
 timeout "${LIMIT:-30}" "$T/qemu/usr/bin/qemu-system-x86_64" -L "$T/qemu/usr/share/qemu" -L "$T/qemu/usr/share/seabios" \
-	-machine q35,memory-backend=ram -object "memory-backend-ram,id=ram,size=${MEM:-128}M,reserve=off" \
+	-machine "q35,memory-backend=ram${MACHINE:+,$MACHINE}" -object "memory-backend-ram,id=ram,size=${MEM:-128}M,reserve=off" \
 	-cpu "${CPU:-qemu64}" -m "${MEM:-128}" -display none -monitor none -serial stdio -no-reboot -net none \
 	-device isa-debug-exit,iobase=0xf4,iosize=1 "$@" ${QEMU_ARGS:-}
 rc=$?

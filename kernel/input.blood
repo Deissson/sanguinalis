@@ -1,4 +1,200 @@
-/// Input events from every keyboard and pointer, in one queue read through /dev/input0.
+/// Input: USB HID and virtio-input devices feed one queue of 8-byte events, read through /dev/input0.
+/// Event: type u8, code u8, x i16, y i16, milliseconds u16. Keys are HID usage numbers on every kind of device.
 namespace kernel
 
-fn hid_report(mut k: Kernel, ram: [u8], ep: Ep, n: u64) { k.keys = k.keys + (ep.kind + n + ram.len() & 0) }
+const EV_KEY: u64 = 1    // code: HID keyboard usage, x: 1 down, 0 up
+const EV_BUTTON: u64 = 2 // code: 0 left, 1 right, 2 middle; x: 1 down, 0 up
+const EV_REL: u64 = 3    // x, y: movement
+const EV_ABS: u64 = 4    // x, y: position, 0..32767
+const EV_WHEEL: u64 = 5  // y: steps, positive away from the user
+
+@derive(Copy) @repr(C) struct Input { r: u64, w: u64, ev: [u64; 256] }
+
+/// Queue an event; when nobody reads, the oldest ones go.
+fn emit(mut k: Kernel, kind: u64, code: u64, x: u64, y: u64) needs { Hw } {
+    k.input.ev[k.input.w % 256] = kind | code << 8 | (x & 0xffff) << 16 | (y & 0xffff) << 32 | (now(k) / MS & 0xffff) << 48
+    k.input.w = k.input.w + 1
+    if k.input.w - k.input.r > 256 { k.input.r = k.input.w - 256 }
+}
+
+/// read(2) on /dev/input0: whole events only.
+fn input_read(mut k: Kernel, mut ram: [u8], pa: u64, n: u64) -> u64 fails { Errno } {
+    if n < 8 { fail Errno { e: EINVAL } }
+    if k.input.r == k.input.w { fail Errno { e: BLOCK } }
+    let m: u64 = 0
+    while m + 8 <= n && k.input.r != k.input.w {
+        wr(mut ram, pa + m, k.input.ev[k.input.r % 256], 8)
+        k.input.r = k.input.r + 1
+        m = m + 8
+    }
+    m
+}
+
+/// Buttons (a bit set) changed from `old` to `new`.
+fn buttons(mut k: Kernel, old: u64, new: u64) needs { Hw } {
+    for b in 0..3u64 { if (old ^ new) >> b & 1 != 0 { emit(mut k, EV_BUTTON, b, new >> b & 1, 0) } }
+}
+
+fn has_key(rep: u64, c: u64) -> bool {
+    for i in 2..8u64 { if rep >> (i * 8) & 255 == c { return true } }
+    false
+}
+
+/// Boot-protocol keyboard report: modifier bits, a pad byte, six pressed keys.
+fn keys(mut k: Kernel, old: u64, new: u64) needs { Hw } {
+    for b in 0..8u64 { if (old ^ new) >> b & 1 != 0 { emit(mut k, EV_KEY, 0xe0 + b, new >> b & 1, 0) } }
+    for i in 2..8u64 {
+        let u = old >> (i * 8) & 255
+        if u > 3 && !has_key(new, u) { emit(mut k, EV_KEY, u, 0, 0) }
+        let d = new >> (i * 8) & 255
+        if d > 3 && !has_key(old, d) { emit(mut k, EV_KEY, d, 1, 0) }
+    }
+}
+
+/// Where a pointer's fields sit in its report: bit offset | size << 16, size 0 when absent.
+@derive(Copy) @repr(C) struct Hid { id: u64, btn: u64, x: u64, y: u64, wheel: u64, max: u64 } // max 0: relative
+
+/// The fixed layout of a boot-protocol mouse.
+fn hid_boot() -> Hid { Hid { id: 0, btn: 3 << 16, x: 8 | 8 << 16, y: 16 | 8 << 16, wheel: 0, max: 0 } }
+
+/// Find the pointer fields in a HID report descriptor of `n` bytes at `at`. `x.size == 0` when there are none.
+fn hid_parse(ram: [u8], at: u64, n: u64) -> Hid {
+    let h = Hid { id: 0, btn: 0, x: 0, y: 0, wheel: 0, max: 0 }
+    let page: u64 = 0
+    let max: u64 = 0
+    let size: u64 = 0
+    let count: u64 = 0
+    let id: u64 = 0
+    let bit: u64 = 0
+    let use_: [u64; 8] = [0; 8]
+    let nuse: u64 = 0
+    let first: u64 = 0 // usage minimum
+    let i: u64 = 0
+    while i < n {
+        let tag = ram[at + i].to_u64()
+        let len = if tag & 3 == 3 { 4 } else { tag & 3 }
+        if i + 1 + len > n { break }
+        let v: u64 = 0
+        for j in 0..len { v = v | ram[at + i + 1 + j].to_u64() << (j * 8) }
+        i = i + 1 + len
+        match tag & 0xfc {
+            0x04 => page = v & 0xffff,
+            0x24 => max = v,
+            0x74 => size = std.num.min(v, 32),
+            0x94 => count = std.num.min(v, 256),
+            0x84 => { id = v & 255; bit = 8 }
+            0x08 => { if nuse < 8 { use_[nuse] = v & 0xffff; nuse = nuse + 1 } }
+            0x18 => first = v & 0xffff,
+            0x80 => { // an input field
+                for j in 0..count {
+                    let f = std.num.min(bit + j * size, 0xffff) | size << 16
+                    let u = if nuse != 0 { use_[std.num.min(j, nuse - 1)] } else { first + j }
+                    if v & 1 != 0 { continue } // constant
+                    if page == 9 && u == 1 && h.btn == 0 { h.btn = f & 0xffff | std.num.min(count * size, 8) << 16 }
+                    if page == 1 && u == 0x30 && h.x == 0 { h.x = f; h.id = id; if v & 4 == 0 { h.max = max } }
+                    if page == 1 && u == 0x31 && h.y == 0 { h.y = f }
+                    if page == 1 && u == 0x38 && h.wheel == 0 { h.wheel = f }
+                }
+                bit = bit + count * size
+                nuse = 0
+                first = 0
+            }
+            0x90 | 0xb0 | 0xa0 | 0xc0 => { nuse = 0; first = 0 } // output, feature, collections
+            _ => {}
+        }
+    }
+    h
+}
+
+/// Extract field `f` from a report of `n` bytes at `at`, sign-extended when `signed`.
+fn hid_field(ram: [u8], at: u64, n: u64, f: u64, signed: bool) -> u64 {
+    let off = f & 0xffff
+    let size = f >> 16
+    if size == 0 || off + size > n * 8 { return 0 }
+    let v: u64 = 0
+    for j in 0..size { v = v | (ram[at + (off + j) / 8].to_u64() >> ((off + j) % 8) & 1) << j }
+    if signed && v >> (size - 1) & 1 != 0 { v | std.u64.MAX << size } else { v }
+}
+
+/// A report of `n` bytes arrived on HID endpoint `e` of USB device `u`.
+fn hid_report(mut k: Kernel, ram: [u8], u: u64, e: u64, n: u64) needs { Hw } {
+    let ep = k.xhc.usb[u].ep[e]
+    if ep.kind == 3 {
+        if n < 8 { return }
+        let new = r64(ram, ep.buf)
+        if new >> 16 & 255 == 1 { return } // too many keys at once
+        keys(mut k, ep.last, new)
+        k.xhc.usb[u].ep[e].last = new
+        return
+    }
+    let h = ep.hid
+    if n == 0 || h.id != 0 && ram[ep.buf].to_u64() != h.id { return }
+    let b = hid_field(ram, ep.buf, n, h.btn, false)
+    let x = hid_field(ram, ep.buf, n, h.x, h.max == 0)
+    let y = hid_field(ram, ep.buf, n, h.y, h.max == 0)
+    let at = (x & 0xffff) << 8 | (y & 0xffff) << 24
+    if h.max != 0 {
+        if at != ep.last & 0xff_ffff_ff00 { emit(mut k, EV_ABS, 0, std.num.min(x * 32767 / h.max, 32767), std.num.min(y * 32767 / h.max, 32767)) }
+    } else if x | y != 0 { emit(mut k, EV_REL, 0, x, y) }
+    let w = hid_field(ram, ep.buf, n, h.wheel, true)
+    if w != 0 { emit(mut k, EV_WHEEL, 0, 0, w) }
+    buttons(mut k, ep.last, b)
+    k.xhc.usb[u].ep[e].last = b & 255 | at
+}
+
+/// HID usage for each Linux key code, which is what virtio-input reports.
+const KEYMAP: [u8; 128] = [
+    0, 0x29, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2d, 0x2e, 0x2a, 0x2b,
+    0x14, 0x1a, 0x08, 0x15, 0x17, 0x1c, 0x18, 0x0c, 0x12, 0x13, 0x2f, 0x30, 0x28, 0xe0, 0x04, 0x16,
+    0x07, 0x09, 0x0a, 0x0b, 0x0d, 0x0e, 0x0f, 0x33, 0x34, 0x35, 0xe1, 0x31, 0x1d, 0x1b, 0x06, 0x19,
+    0x05, 0x11, 0x10, 0x36, 0x37, 0x38, 0xe5, 0x55, 0xe2, 0x2c, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
+    0x3f, 0x40, 0x41, 0x42, 0x43, 0x53, 0x47, 0x5f, 0x60, 0x61, 0x56, 0x5c, 0x5d, 0x5e, 0x57, 0x59,
+    0x5a, 0x5b, 0x62, 0x63, 0, 0, 0x64, 0x44, 0x45, 0, 0, 0, 0, 0, 0, 0,
+    0x58, 0xe4, 0x54, 0x46, 0xe6, 0, 0x4a, 0x52, 0x4b, 0x50, 0x4f, 0x4d, 0x51, 0x4e, 0x49, 0x4c,
+    0, 0x7f, 0x81, 0x80, 0, 0x67, 0, 0x48, 0, 0, 0, 0, 0, 0xe3, 0xe7, 0x65,
+]
+
+/// Give event buffer `i` of virtio device `v` to the device.
+fn vinput_arm(mut ram: [u8], v: Vio, i: u64) needs { Hw } {
+    vq_desc(mut ram, v.q[0], i, v.q[0].pa + 2560 + i * 8, 8, 2, 0)
+    vq_go(mut ram, v.q[0], 0, i)
+}
+
+fn vinput_open(mut k: Kernel, mut ram: [u8], slot: u64) needs { Hw } {
+    // the range of the absolute axes, 0 for a mouse
+    let c = k.vio[slot].dev
+    Hw.mmio_w(c, 1, 0x12)
+    Hw.mmio_w(c + 1, 1, 0)
+    k.vio[slot].s[0] = if Hw.mmio_r(c + 2, 1) >= 8 { std.num.max(Hw.mmio_r(c + 12, 4), 1) } else { 0 }
+    for i in 0..k.vio[slot].q[0].n { let v = k.vio[slot]; vinput_arm(mut ram, v, i) }
+}
+
+/// Turn finished evdev-style events of device `d` into ours. `s` is axis range, x, y, "moved".
+fn vinput_poll(mut k: Kernel, mut ram: [u8], d: u64) needs { Hw } {
+    while true {
+        let (i, _) = vq_done(mut ram, mut k.vio[d].q[0])
+        if i >= k.vio[d].q[0].n { return }
+        let e = r64(ram, k.vio[d].q[0].pa + 2560 + i * 8)
+        let v = k.vio[d]
+        vinput_arm(mut ram, v, i)
+        let code = e >> 16 & 0xffff
+        let val = e >> 32
+        match e & 0xffff {
+            0 => if v.s[3] != 0 {
+                if v.s[0] != 0 { emit(mut k, EV_ABS, 0, v.s[1] * 32767 / v.s[0], v.s[2] * 32767 / v.s[0]) }
+                else { emit(mut k, EV_REL, 0, v.s[1], v.s[2]); k.vio[d].s[1] = 0; k.vio[d].s[2] = 0 }
+                k.vio[d].s[3] = 0
+            },
+            1 => {
+                if code < 128 && KEYMAP[code] != 0 && val < 2 { emit(mut k, EV_KEY, KEYMAP[code].to_u64(), val, 0) }
+                if code >= 0x110 && code < 0x113 { emit(mut k, EV_BUTTON, code - 0x110, val & 1, 0) }
+            }
+            2 => {
+                if code < 2 { k.vio[d].s[1 + code] = v.s[1 + code].wrapping_add(val); k.vio[d].s[3] = 1 }
+                if code == 8 { emit(mut k, EV_WHEEL, 0, 0, val) }
+            }
+            3 => if code < 2 { k.vio[d].s[1 + code] = std.num.min(val, v.s[0]); k.vio[d].s[3] = 1 },
+            _ => {}
+        }
+    }
+}

@@ -12,8 +12,9 @@ const DEV_ZERO: u64 = 1
 const DEV_RANDOM: u64 = 2
 const DEV_PTMX: u64 = 3
 const DEV_CTTY: u64 = 4
-const DEV_TTY: u64 = 8  // + line: console, then pty slaves
-const DEV_PTM: u64 = 16 // + line: pty masters
+const DEV_INPUT: u64 = 6
+const DEV_TTY: u64 = 16 // + line: console, then pty slaves
+const DEV_PTM: u64 = 24 // + line: pty masters
 
 /// Path resolution result: the node (or NONE), its directory, and where its name sits in the path.
 @derive(Copy) struct Walk { node: u64, dir: u64, at: u64, len: u64 }
@@ -156,7 +157,7 @@ fn mount(mut nodes: [Node], ram: [u8], img: u64) -> u64 fails { Errno } {
     let pts = mknode(mut nodes, dev, b"pts", DIR, 0, 0)?
     let first: u64 = 0
     for b in 0..DEV_PTM + NTTY {
-        let name: [u8] = match b { 0 => b"null", 1 => b"zero", 2 => b"random", 3 => b"ptmx", 4 => b"tty", 5 => b"urandom", 8 => b"console", _ => b"" }
+        let name: [u8] = match b { 0 => b"null", 1 => b"zero", 2 => b"random", 3 => b"ptmx", 4 => b"tty", 5 => b"urandom", 6 => b"input0", 16 => b"console", _ => b"" }
         let n = if b > DEV_TTY && b < DEV_TTY + NTTY { mknode(mut nodes, pts, [(48 + b - DEV_TTY).to_u8()], CHR, b, 0)? }
             else { mknode(mut nodes, if name.len() == 0 { NONE } else { dev }, name, CHR, b, 0)? }
         if b == 0 { first = n }
@@ -204,6 +205,7 @@ fn node_io(mut k: Kernel, mut ram: [u8], fi: u64, pa: u64, n: u64, out: bool) ->
             let line = nd.base - (if master { DEV_PTM } else { DEV_TTY })
             return if out { tty_write(mut k, mut ram, line, pa, n, master)? } else { tty_read(mut k, mut ram, line, pa, n, master)? }
         }
+        if nd.base == DEV_INPUT { return if out { fail Errno { e: ENODEV } } else { input_read(mut k, mut ram, pa, n)? } }
         if out { return n }
         if nd.base == DEV_NULL { return 0 }
         for j in 0..n { ram[pa + j] = if nd.base == DEV_ZERO { 0 } else { rnd(mut k.rng).to_u8() } }

@@ -36,7 +36,7 @@ The IR rewriting depends on the exact 0.0.25 output. `scripts/setup.sh` pins tha
 
 ## Storage gaps
 
-- USB devices behind a hub are not found, 4Kn disks are refused, and only NVMe namespace 1 is used.
+- USB devices behind a hub are not found (keyboards with a built-in hub included), 4Kn disks are refused, and only NVMe namespace 1 is used.
 - Files stop at 1 GiB; the table of known files and directories holds 1024, so one directory with more entries than that cannot be opened. Names over 57 bytes are not shown.
 - There is no journal: after a power cut run `e2fsck` on the data partition.
 

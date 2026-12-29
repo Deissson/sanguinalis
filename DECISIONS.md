@@ -44,3 +44,5 @@ Each entry is the simplest reproducible option that met the goal; alternatives a
 37. **Block transfers are synchronous**, one page at a time and polled. The whole kernel waits, which keeps every driver to about a hundred lines and avoids any locking or request queue.
 38. **Only a disk that says so is mounted.** The kernel mounts, and therefore writes, only a GPT partition named `sanguinalis-data` or a whole disk with the ext2 label `sanguinalis`.
 39. **USB is xHCI with devices on root ports.** No external hubs; the storage class is bulk-only SCSI.
+40. **One input queue, `/dev/input0`.** Keyboards and pointers of every kind produce the same 8-byte events, with USB HID usages as key codes. Key repeat and layouts belong to the reader. Keyboards use the HID boot protocol; for pointers the kernel reads the report descriptor, so wheels, tablets and mice with report ids work.
+41. **No PS/2, ISA, ATA or CMOS code.** `scripts/test.sh` rejects those port numbers in the sources, and the input test runs with the emulated PS/2 controller switched off.
