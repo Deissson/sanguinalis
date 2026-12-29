@@ -1,0 +1,261 @@
+/// TCP: the states of RFC 9293, go-back-N retransmission with an adaptive timeout, slow start and congestion
+/// avoidance. Segments that arrive out of order are dropped and asked for again. No window scaling, SACK or timestamps.
+namespace kernel
+
+const CLOSED: u64 = 0
+const LISTEN: u64 = 1
+const SYN_SENT: u64 = 2
+const SYN_RCVD: u64 = 3
+const ESTABLISHED: u64 = 4
+const FIN_WAIT1: u64 = 5
+const FIN_WAIT2: u64 = 6
+const CLOSING: u64 = 7
+const TIME_WAIT: u64 = 8
+const CLOSE_WAIT: u64 = 9
+const LAST_ACK: u64 = 10
+
+const FIN: u64 = 1
+const SYN: u64 = 2
+const RST: u64 = 4
+const PSH: u64 = 8
+const ACK: u64 = 16
+
+/// How far sequence number `a` is ahead of `b`; more than half the space means behind.
+fn ahead(a: u64, b: u64) -> u64 { a.wrapping_sub(b) & M32 }
+
+/// Start the retransmission timer.
+fn tcp_arm(mut k: Kernel, s: u64) needs { Hw } { k.net.s[s].timer = now(k) + k.net.s[s].rto }
+
+/// Fill in and send a TCP header with `n` bytes of payload already behind it.
+fn tcp_head(mut k: Kernel, mut ram: [u8], ports: u64, dst: u64, seq: u64, ack: u64, flags: u64, wnd: u64, n: u64) needs { Hw } {
+    let h = k.net.buf + HEAD
+    let len: u64 = if flags & SYN != 0 { 24 } else { 20 }
+    wn(mut ram, h, ports, 4)
+    wn(mut ram, h + 4, seq, 4)
+    wn(mut ram, h + 8, if flags & ACK != 0 { ack } else { 0 }, 4)
+    wn(mut ram, h + 12, len / 4 << 28 | flags << 16 | wnd, 4)
+    wn(mut ram, h + 16, 0, 4)
+    if flags & SYN != 0 { wn(mut ram, h + 20, 0x0204_05b4, 4) } // MSS 1460
+    wn(mut ram, h + 16, l4_sum(ram, h, len + n, src_ip(k, dst), dst, TCP) ^ 0xffff, 2)
+    ip_send(mut k, mut ram, TCP, dst, len + n)
+}
+
+/// Send one segment of socket `s`: `n` bytes from the transmit buffer starting at sequence number `seq`.
+fn tcp_seg(mut k: Kernel, mut ram: [u8], s: u64, seq: u64, n: u64, flags: u64) needs { Hw } {
+    let p = net_buf(mut k, mut ram)
+    if p == 0 { return }
+    let c = k.net.s[s]
+    if n != 0 {
+        // these pages exist: the bytes were written before
+        if (try fifo_copy(mut k, mut ram, c.tx, c.tx.r + ahead(seq, c.una), p + HEAD + 20, n, false)) is .Err(_) { net_drop(mut k, mut ram); return }
+    }
+    let wnd = std.num.min(SBUF - (c.rx.w - c.rx.r), 65535)
+    tcp_head(mut k, mut ram, c.lport << 16 | c.rport, c.rip, seq, c.rcv, flags, wnd, n)
+}
+
+/// Send whatever the windows allow; with `force`, at least an acknowledgement.
+fn tcp_out(mut k: Kernel, mut ram: [u8], s: u64, force: bool) needs { Hw } {
+    let owed = force
+    while true {
+        let c = k.net.s[s]
+        if c.state < ESTABLISHED { return }
+        let off = ahead(c.nxt, c.una)
+        let have = c.tx.w - c.tx.r
+        let win = std.num.min(c.wnd, c.cwnd)
+        let n = std.num.min(std.num.min(have.saturating_sub(off), win.saturating_sub(off)), c.mss)
+        let fin = c.fin & 1 != 0 && off + n == have
+        if n == 0 && !fin {
+            if owed { tcp_seg(mut k, mut ram, s, c.nxt, 0, ACK) }
+            if have != 0 && c.timer == 0 { tcp_arm(mut k, s) } // the peer's window is closed: probe it later
+            return
+        }
+        tcp_seg(mut k, mut ram, s, c.nxt, n, ACK | (if n != 0 { PSH } else { 0 }) | (if fin { FIN } else { 0 }))
+        owed = false
+        let nxt = (c.nxt + n + (if fin { 1 } else { 0 })) & M32
+        k.net.s[s].nxt = nxt
+        if ahead(nxt, c.una) > ahead(c.top, c.una) {
+            k.net.s[s].top = nxt
+            if c.sent == 0 { k.net.s[s].sent = now(k); k.net.s[s].mark = nxt }
+        }
+        if c.timer == 0 { tcp_arm(mut k, s) }
+        if fin { return }
+    }
+}
+
+/// We are done sending: queue a FIN behind the data.
+fn tcp_shut(mut k: Kernel, mut ram: [u8], s: u64) needs { Hw } {
+    if k.net.s[s].fin & 1 != 0 { return }
+    k.net.s[s].fin = k.net.s[s].fin | 1
+    match k.net.s[s].state {
+        SYN_RCVD | ESTABLISHED => k.net.s[s].state = FIN_WAIT1,
+        CLOSE_WAIT => k.net.s[s].state = LAST_ACK,
+        _ => {}
+    }
+    tcp_out(mut k, mut ram, s, false)
+}
+
+/// The connection is over with error `e` (0 for a clean end).
+fn tcp_end(mut k: Kernel, mut ram: [u8], s: u64, e: u64) {
+    if k.net.s[s].open == 0 { sock_free(mut k, mut ram, s); return }
+    k.net.s[s].state = CLOSED
+    k.net.s[s].timer = 0
+    k.net.s[s].err = e
+}
+
+fn tcp_timer(mut k: Kernel, mut ram: [u8], s: u64) needs { Hw } {
+    let c = k.net.s[s]
+    k.net.s[s].timer = 0
+    if c.state == TIME_WAIT || c.state == FIN_WAIT2 { if c.open == 0 { sock_free(mut k, mut ram, s) }; return }
+    if c.tries == 8 { tcp_end(mut k, mut ram, s, 60); return } // ETIMEDOUT
+    k.net.s[s].tries = c.tries + 1
+    k.net.s[s].rto = std.num.min(c.rto * 2, 60_000 * MS)
+    k.net.s[s].sent = 0
+    if c.state == SYN_SENT { tcp_seg(mut k, mut ram, s, c.una, 0, SYN); tcp_arm(mut k, s); return }
+    if c.state == SYN_RCVD { tcp_seg(mut k, mut ram, s, c.una, 0, SYN | ACK); tcp_arm(mut k, s); return }
+    if c.wnd == 0 && c.tx.r != c.tx.w { // window probe: one byte
+        tcp_seg(mut k, mut ram, s, c.una, 1, ACK)
+        if c.nxt == c.una { k.net.s[s].nxt = (c.una + 1) & M32; k.net.s[s].top = k.net.s[s].nxt }
+        tcp_arm(mut k, s)
+        return
+    }
+    tcp_back(mut k, s, c.mss)
+    tcp_out(mut k, mut ram, s, false)
+}
+
+/// Loss: start again from the oldest unacknowledged byte with a smaller window.
+fn tcp_back(mut k: Kernel, s: u64, cwnd: u64) {
+    let c = k.net.s[s]
+    k.net.s[s].slow = std.num.max(ahead(c.top, c.una) / 2, 2 * c.mss)
+    k.net.s[s].cwnd = std.num.max(cwnd, c.mss)
+    k.net.s[s].nxt = c.una
+    k.net.s[s].sent = 0
+}
+
+/// One valid segment of `len` bytes at `at` from `src`.
+fn tcp_rx(mut k: Kernel, mut ram: [u8], src: u64, at: u64, len: u64) needs { Hw } {
+    let rport = n16(ram, at)
+    let lport = n16(ram, at + 2)
+    let seq = n32(ram, at + 4)
+    let ack = n32(ram, at + 8)
+    let head = (ram[at + 12] >> 4).to_u64() * 4
+    let fl = ram[at + 13].to_u64()
+    if head < 20 || head > len { return }
+    let n = len - head
+    let s = NSOCK
+    for i in 0..NSOCK {
+        let c = k.net.s[i]
+        if c.proto != TCP || c.lport != lport || c.state == CLOSED { continue }
+        if c.rip == src && c.rport == rport && c.state != LISTEN { s = i; break }
+        if c.state == LISTEN && fl & (SYN | ACK | RST) == SYN { s = i }
+    }
+    if s == NSOCK { // nobody: refuse
+        if fl & RST != 0 || net_buf(mut k, mut ram) == 0 { return }
+        let ports = lport << 16 | rport
+        if fl & ACK != 0 { tcp_head(mut k, mut ram, ports, src, ack, 0, RST, 0, 0) }
+        else { tcp_head(mut k, mut ram, ports, src, 0, seq + n + (fl & 1) + (fl >> 1 & 1), RST | ACK, 0, 0) }
+        return
+    }
+    let mss: u64 = 536
+    if fl & SYN != 0 {
+        let i: u64 = 20
+        while i + 4 <= head {
+            let kind = ram[at + i]
+            if kind == 0 { break }
+            if kind == 1 { i = i + 1; continue }
+            if kind == 2 { mss = std.num.clamp(n16(ram, at + i + 2), 64, 1460); break }
+            i = i + std.num.max(ram[at + i + 1].to_u64(), 2)
+        }
+    }
+    if k.net.s[s].state == LISTEN {
+        let waiting: u64 = 0
+        for i in 0..NSOCK { if k.net.s[i].from == s + 1 { waiting = waiting + 1 } }
+        if waiting >= k.net.s[s].backlog { return }
+        if (try sock_new(mut k, mut ram, TCP)) is .Ok(c) {
+            let iss = rnd(mut k.rng) & M32
+            k.net.s[c] = Sock {
+                proto: TCP, lport, rip: src, rport, state: SYN_RCVD, from: s + 1, una: iss, nxt: (iss + 1) & M32, top: (iss + 1) & M32,
+                rcv: (seq + 1) & M32, wnd: n16(ram, at + 14), mss, cwnd: 4 * mss, ..no_sock()
+            }
+            tcp_seg(mut k, mut ram, c, iss, 0, SYN | ACK)
+            tcp_arm(mut k, c)
+        }
+        return
+    }
+    let c = k.net.s[s]
+    if c.state == SYN_SENT {
+        if fl & ACK != 0 && ack != c.nxt { return }
+        if fl & RST != 0 { if fl & ACK != 0 { tcp_end(mut k, mut ram, s, 61) }; return } // ECONNREFUSED
+        if fl & (SYN | ACK) != SYN | ACK { return }
+        k.net.s[s].state = ESTABLISHED
+        k.net.s[s].una = ack
+        k.net.s[s].rcv = (seq + 1) & M32
+        k.net.s[s].wnd = n16(ram, at + 14)
+        k.net.s[s].mss = mss
+        k.net.s[s].cwnd = 4 * mss
+        k.net.s[s].timer = 0
+        k.net.s[s].tries = 0
+        k.net.s[s].rto = 1000 * MS
+        tcp_out(mut k, mut ram, s, true)
+        return
+    }
+    // in the window? A retransmission lies behind `rcv`
+    let skip = ahead(c.rcv, seq)
+    if fl & RST != 0 { if skip == 0 || ahead(seq, c.rcv) < SBUF { tcp_end(mut k, mut ram, s, 54) }; return } // ECONNRESET
+    if fl & SYN != 0 { if c.state == SYN_RCVD { tcp_seg(mut k, mut ram, s, c.una, 0, SYN | ACK) } else { tcp_out(mut k, mut ram, s, true) }; return }
+    if fl & ACK == 0 { return }
+    let wnd = n16(ram, at + 14)
+    let got = ahead(ack, c.una)
+    if got <= ahead(c.top, c.una) {
+        k.net.s[s].wnd = wnd
+        if got != 0 {
+            if c.state == SYN_RCVD { k.net.s[s].state = ESTABLISHED; c.una = (c.una + 1) & M32; got = got - 1 }
+            let data = std.num.min(got, c.tx.w - c.tx.r)
+            k.net.s[s].tx.r = c.tx.r + data
+            k.net.s[s].una = ack
+            if ahead(ack, c.nxt) < 1 << 31 { k.net.s[s].nxt = ack }
+            k.net.s[s].dup = 0
+            k.net.s[s].tries = 0
+            k.net.s[s].cwnd = std.num.min(c.cwnd + (if c.cwnd < c.slow { std.num.min(got, 2 * c.mss) } else { std.num.max(c.mss * c.mss / c.cwnd, 1) }), SBUF)
+            if c.sent != 0 && ahead(ack, c.mark) < 1 << 31 { // round trip measured
+                k.net.s[s].rto = std.num.clamp((c.rto * 3 + (now(k) - c.sent) * 4) / 4, 200 * MS, 60_000 * MS)
+                k.net.s[s].sent = 0
+            }
+            k.net.s[s].timer = 0
+            if ack != c.top { tcp_arm(mut k, s) }
+            else if c.fin & 1 != 0 && k.net.s[s].tx.r == c.tx.w { // our FIN got through
+                match c.state {
+                    FIN_WAIT1 => { k.net.s[s].state = FIN_WAIT2; if c.open == 0 { k.net.s[s].timer = now(k) + 60_000 * MS } }
+                    CLOSING => { k.net.s[s].state = TIME_WAIT; k.net.s[s].timer = now(k) + 10_000 * MS }
+                    LAST_ACK => { tcp_end(mut k, mut ram, s, 0); return }
+                    _ => {}
+                }
+            }
+        } else if n == 0 && fl & FIN == 0 && ack != c.top && wnd == c.wnd && wnd != 0 {
+            k.net.s[s].dup = c.dup + 1
+            if c.dup == 2 { tcp_back(mut k, s, ahead(c.top, c.una) / 2) }
+        }
+    }
+    let owed = n != 0 || fl & FIN != 0
+    if k.net.s[s].state != SYN_RCVD && skip <= n && k.net.s[s].fin & 2 == 0 {
+        let f = k.net.s[s].rx
+        let m = std.num.min(n - skip, SBUF - (f.w - f.r))
+        if m != 0 && k.net.s[s].open == 0 && k.net.s[s].from == 0 { // the program is gone, nobody will read this
+            tcp_seg(mut k, mut ram, s, k.net.s[s].nxt, 0, RST | ACK)
+            sock_free(mut k, mut ram, s)
+            return
+        }
+        if (try rx_put(mut k, mut ram, s, at + head + skip, m)) is .Err(_) { return }
+        k.net.s[s].rcv = (c.rcv + m) & M32
+        if fl & FIN != 0 && skip + m == n {
+            k.net.s[s].rcv = (k.net.s[s].rcv + 1) & M32
+            k.net.s[s].fin = k.net.s[s].fin | 2
+            match k.net.s[s].state {
+                ESTABLISHED => k.net.s[s].state = CLOSE_WAIT,
+                FIN_WAIT1 => k.net.s[s].state = CLOSING,
+                FIN_WAIT2 => { k.net.s[s].state = TIME_WAIT; k.net.s[s].timer = now(k) + 10_000 * MS }
+                _ => {}
+            }
+        }
+    }
+    tcp_out(mut k, mut ram, s, owed)
+}

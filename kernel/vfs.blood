@@ -5,6 +5,7 @@ const FIFO: u64 = 1
 const CHR: u64 = 2
 const DIR: u64 = 4
 const REG: u64 = 8
+const SOCK: u64 = 12
 const NONE: u64 = 0xffff
 
 const DEV_NULL: u64 = 0
@@ -226,7 +227,8 @@ fn node_io(mut k: Kernel, mut ram: [u8], fi: u64, pa: u64, n: u64, out: bool) ->
             std.slice.copy_within(mut ram, pa, nd.base + at, m)
             k.nodes[i].cap = nd.cap + m
         }
-    } else { fail Errno { e: EISDIR } }
+    } else if CONFIG_NET && nd.kind == SOCK { return sock_io(mut k, mut ram, nd.base, pa, n, out)? }
+    else { fail Errno { e: EISDIR } }
     m
 }
 
@@ -240,6 +242,10 @@ fn file_close(mut k: Kernel, mut ram: [u8], fi: u64) needs { Hw } {
     }
     if k.files[fi].refs == 0 && k.nodes[i].parent == NONE && (k.nodes[i].kind == REG || k.nodes[i].kind == DIR) && !node_open(k, i) {
         file_free(mut k, mut ram, i)
+    }
+    if CONFIG_NET && k.files[fi].refs == 0 && k.nodes[i].kind == SOCK {
+        k.nodes[i].kind = 0
+        sock_close(mut k, mut ram, k.nodes[i].base)
     }
     if COMPAT_FREEBSD && k.files[fi].refs == 0 && k.nodes[i].kind == KQ {
         release(mut k.f, mut ram, k.nodes[i].base)

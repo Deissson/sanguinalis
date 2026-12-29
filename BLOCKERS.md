@@ -34,6 +34,12 @@ The IR rewriting depends on the exact 0.0.25 output. `scripts/setup.sh` pins tha
 5. The date comes from the UEFI firmware at boot. Under direct QEMU boot it is unknown, and continues from the last write to `/data`.
 6. A kernel panic is only visible on the serial console.
 
+## Network gaps
+
+- The Realtek gigabit chips (RTL8168/8111 and relatives) are recognised by PCI id and set up, but only the shared ring code has run, on QEMU's RTL8139C+. The PHY is used as the firmware left it, without Realtek's PHY firmware patches. The 2.5G RTL8125 is not supported.
+- IPv4 only: no IPv6, fragments, routing table or packet filter. One interface.
+- DHCP leases are not renewed.
+
 ## Storage gaps
 
 - USB devices behind a hub are not found (keyboards with a built-in hub included), 4Kn disks are refused, and only NVMe namespace 1 is used.

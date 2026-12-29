@@ -173,6 +173,18 @@ const UNBLOCKABLE: u64 = 0xffff_ffff_fffe_feff
             let n = if nr == 480 { k.files[fd_file(k, a[0])?].node } else { found(path(mut k, mut ram, AT_FDCWD, a[0])?)? }
             truncate(mut k, mut ram, n, a[1])?
         }
+        97 => if CONFIG_NET { return socket(mut k, mut ram, a[0], a[1], a[2])? } else { return nosys(nr)? },
+        104 | 106 | 30 | 98 | 133 | 29 | 105 => if CONFIG_NET {
+            return net_call(mut k, mut ram, match nr { 104 => 0, 106 => 1, 30 => 2, 98 => 3, 133 => 4, 29 => 5, _ => 6 }, [a[0], a[1], a[2], if nr == 30 { 0 } else { a[3] }, a[4], a[5]])?
+        } else { return nosys(nr)? },
+        541 => if CONFIG_NET { return accept(mut k, mut ram, a[0], a[1], a[2], a[3])? } else { return nosys(nr)? },
+        118 => if CONFIG_NET { sockopt(mut k, mut ram, a[0], a[1], a[2], a[3], a[4], false)? } else { return nosys(nr)? },
+        31 | 32 => if CONFIG_NET {
+            let c = k.net.s[sock_of(k, a[0])?]
+            if nr == 31 && c.rip == 0 { fail Errno { e: 57 } } // ENOTCONN
+            addr_out(mut k, mut ram, a[1], a[2], if nr == 31 { c.rip } else { src_ip(k, c.rip) }, if nr == 31 { c.rport } else { c.lport })?
+        } else { return nosys(nr)? },
+        134 => if CONFIG_NET { shutdown(mut k, mut ram, a[0], a[1])? } else { return nosys(nr)? },
         12 => { let n = found(path(mut k, mut ram, AT_FDCWD, a[0])?)?; chdir(mut k, n)? }
         13 => { let n = k.files[fd_file(k, a[0])?].node; chdir(mut k, n)? }
         17 => { // break: returns the new break; an address below the data segment is a query

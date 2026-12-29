@@ -4,6 +4,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <dlfcn.h>
@@ -74,6 +76,17 @@ int main(void) {
 	memset(b, 0, sizeof b); t("echo", read(m, b, 99) > 0 && !strncmp(b, "hex\b \bllo\r\n", 11));
 	cfmakeraw(&tm); tcsetattr(sl, TCSANOW, &tm); write(m, "q", 1); t("raw", read(sl, b, 9) == 1 && b[0] == 'q');
 	t("time moves", (a = ms(), usleep(10000), ms() - a >= 10));
+
+	/* sockets over loopback */
+	struct sockaddr_in sa4 = { .sin_len = 16, .sin_family = AF_INET, .sin_port = htons(7), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }, peer; socklen_t sl4 = sizeof peer;
+	int ls = socket(AF_INET, SOCK_STREAM, 0), cs = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), as, one = 1;
+	t("listen", setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, 4) == 0 && bind(ls, (void *)&sa4, 16) == 0 && listen(ls, 5) == 0);
+	t("connect", connect(cs, (void *)&sa4, 16) == 0 && (as = accept(ls, (void *)&peer, &sl4)) >= 0 && sl4 == 16 && peer.sin_addr.s_addr == sa4.sin_addr.s_addr);
+	struct pollfd pf = { as, POLLIN, 0 }; t("socket poll", poll(&pf, 1, 0) == 0 && write(cs, "tcp", 3) == 3 && poll(&pf, 1, 1000) == 1);
+	memset(b, 0, sizeof b); t("tcp", recv(as, b, 99, 0) == 3 && !strcmp(b, "tcp") && shutdown(cs, SHUT_WR) == 0 && read(as, b, 9) == 0);
+	int us = socket(AF_INET, SOCK_DGRAM, 0), vs = socket(AF_INET, SOCK_DGRAM, 0); sl4 = 16;
+	t("udp", bind(us, (void *)&sa4, 16) == 0 && sendto(vs, "dgram", 5, 0, (void *)&sa4, 16) == 5 && recvfrom(us, b, 99, 0, (void *)&peer, &sl4) == 5
+		&& getsockname(vs, (void *)&sa4, &sl4) == 0 && sa4.sin_port == peer.sin_port);
 
 	printf("dyn: %d checks, %d failed\n", n, fails);
 	return fails != 0;

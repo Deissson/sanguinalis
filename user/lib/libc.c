@@ -174,7 +174,7 @@ const char *strerror(int e)
 		{ ENOEXEC, "not an executable" }, { ENOMEM, "out of memory" }, { EACCES, "permission denied" }, { EEXIST, "exists" },
 		{ ENOTDIR, "not a directory" }, { EISDIR, "is a directory" }, { EINVAL, "invalid argument" }, { ENOSPC, "no space" },
 		{ EROFS, "read-only file system" }, { ETIMEDOUT, "timed out" }, { ECONNREFUSED, "connection refused" },
-		{ ENOTEMPTY, "directory not empty" }, { ENOSYS, "not supported" } };
+		{ EHOSTUNREACH, "no route or name" }, { ENXIO, "no such device" }, { ENOTEMPTY, "directory not empty" }, { ENOSYS, "not supported" } };
 	static char b[16];
 	for (unsigned i = 0; i < sizeof t / sizeof *t; i++)
 		if (t[i].e == e)

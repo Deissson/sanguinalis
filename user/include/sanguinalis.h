@@ -12,9 +12,9 @@ typedef int pid_t;
 
 extern int errno;
 extern char **environ;
-enum { EPERM = 1, ENOENT, ESRCH, EINTR, EIO, ENOEXEC = 8, EBADF, ECHILD, ENOMEM = 12, EACCES, EFAULT, EEXIST = 17,
+enum { EPERM = 1, ENOENT, ESRCH, EINTR, EIO, ENXIO, ENOEXEC = 8, EBADF, ECHILD, ENOMEM = 12, EACCES, EFAULT, EEXIST = 17,
 	ENOTDIR = 20, EISDIR, EINVAL, EMFILE = 24, ENOTTY, EFBIG = 27, ENOSPC, ESPIPE, EROFS, EPIPE = 32, ERANGE = 34, EAGAIN,
-	ETIMEDOUT = 60, ECONNREFUSED, ENAMETOOLONG = 63, ENOTEMPTY = 66, ENOSYS = 78 };
+	ETIMEDOUT = 60, ECONNREFUSED, ENAMETOOLONG = 63, EHOSTUNREACH = 65, ENOTEMPTY = 66, ENOSYS = 78 };
 
 /* files */
 enum { O_RDONLY, O_WRONLY, O_RDWR, O_NONBLOCK = 4, O_APPEND = 8, O_CREAT = 0x200, O_TRUNC = 0x400, O_EXCL = 0x800,
@@ -81,6 +81,37 @@ int reboot(int);
 /* input: read whole events from /dev/input0 */
 enum { EV_KEY = 1, EV_BUTTON, EV_REL, EV_ABS, EV_WHEEL }; /* key code: USB HID usage; x: 1 down, 0 up; EV_ABS: 0..32767 */
 struct input_event { uint8_t type, code; int16_t x, y; uint16_t ms; };
+
+/* network: IPv4 only. The BSD calls and constants, with addresses passed as void * */
+typedef uint32_t socklen_t;
+struct in_addr { uint32_t s_addr; };
+struct sockaddr_in { uint8_t sin_len, sin_family; uint16_t sin_port; struct in_addr sin_addr; uint8_t sin_zero[8]; };
+enum { AF_INET = 2, SOCK_STREAM = 1, SOCK_DGRAM, SOCK_CLOEXEC = 0x10000000, SOCK_NONBLOCK = 0x20000000 };
+enum { IPPROTO_ICMP = 1, IPPROTO_TCP = 6, IPPROTO_UDP = 17, SOL_SOCKET = 0xffff, SO_REUSEADDR = 4, SO_ERROR = 0x1007 };
+enum { SHUT_RD, SHUT_WR, SHUT_RDWR, MSG_DONTWAIT = 0x80 };
+#define htons(v) __builtin_bswap16(v)
+#define ntohs(v) __builtin_bswap16(v)
+#define htonl(v) __builtin_bswap32(v)
+#define ntohl(v) __builtin_bswap32(v)
+int socket(int, int, int); /* SOCK_DGRAM with IPPROTO_ICMP: echo requests and replies */
+int bind(int, const void *, socklen_t);
+int listen(int, int);
+int accept(int, void *, socklen_t *);
+int connect(int, const void *, socklen_t);
+int shutdown(int, int);
+ssize_t send(int, const void *, size_t, int);
+ssize_t recv(int, void *, size_t, int);
+ssize_t sendto(int, const void *, size_t, int, const void *, socklen_t);
+ssize_t recvfrom(int, void *, size_t, int, void *, socklen_t *);
+int setsockopt(int, int, int, const void *, socklen_t);
+int getsockopt(int, int, int, void *, socklen_t *);
+struct netif { uint8_t mac[6], kind, link; uint32_t ip, mask, gw, dns; }; /* host order; kind 0: no interface */
+#define NETGET 0x40184e01ul /* ioctl on any socket */
+#define NETSET 0x80184e02ul
+struct sockaddr_in ipv4(uint32_t ip, int port); /* the helpers below use host order */
+int inet_ip(const char *, uint32_t *);
+char *ip_str(uint32_t, char[16]);
+int resolve(const char *, uint32_t *);
 
 /* memory */
 enum { PROT_NONE, PROT_READ, PROT_WRITE, PROT_EXEC = 4 };

@@ -1,0 +1,646 @@
+/// IPv4 over one Ethernet interface: ARP, ICMP echo, UDP, TCP and the socket table. Addresses and ports are kept in
+/// host order. Packets are built in place in the driver's transmit buffers; `at` is the Ethernet header.
+namespace kernel
+
+const NSOCK: u64 = 32
+const SBUF: u64 = 65536 // per direction, in pages that appear when first used
+const M32: u64 = 0xffff_ffff
+const ICMP: u64 = 1
+const TCP: u64 = 6
+const UDP: u64 = 17
+const HEAD: u64 = 34    // Ethernet and IPv4 headers
+
+/// A circular buffer: `r` and `w` count bytes, pages are filled in on demand.
+@derive(Copy) @repr(C) struct Fifo { r: u64, w: u64, pg: [u64; 16] }
+
+@derive(Copy) @repr(C) struct Sock {
+    proto: u64   // 0: free
+    open: u64    // a descriptor refers to it
+    lport: u64
+    rip: u64
+    rport: u64
+    err: u64     // reported once by the next call
+    rx: Fifo     // stream bytes, or datagrams: length u16, port u16, address u32, data
+    // TCP only
+    tx: Fifo     // from the first unacknowledged byte on
+    state: u64
+    calls: u64   // a connect(2) is waiting
+    from: u64    // listening socket this one waits on, + 1
+    backlog: u64
+    una: u64     // sequence numbers: oldest unacknowledged, next to send, highest ever sent
+    nxt: u64
+    top: u64
+    wnd: u64     // the peer's window
+    rcv: u64     // next expected
+    fin: u64     // 1: we are done sending, 2: the peer is
+    mss: u64
+    cwnd: u64
+    slow: u64    // slow-start threshold
+    dup: u64
+    rto: u64     // ns
+    timer: u64   // deadline, 0 when off
+    tries: u64
+    mark: u64    // the acknowledgement being timed, and when it was sent
+    sent: u64
+}
+
+@derive(Copy) @repr(C) struct Arp { ip: u64, mac: u64 }
+
+@repr(C) struct Net {
+    kind: u64    // driver: 0 none, 1 virtio, 2 realtek
+    unit: u64
+    mac: u64     // first byte lowest
+    ip: u64
+    mask: u64
+    gw: u64
+    dns: u64
+    id: u64
+    port: u64    // last ephemeral port
+    buf: u64     // transmit buffer handed out by net_buf
+    wait: u64    // packet parked until its next hop answers ARP: page, length, address
+    wlen: u64
+    wip: u64
+    nloop: u64   // packets to ourselves: page | length
+    loops: [u64; 16]
+    narp: u64
+    arp: [Arp; 16]
+    s: [Sock; 32]
+}
+
+fn no_sock() -> Sock {
+    let f = Fifo { r: 0, w: 0, pg: [0; 16] }
+    Sock { proto: 0, open: 0, lport: 0, rip: 0, rport: 0, err: 0, rx: f, tx: f, state: 0, calls: 0, from: 0, backlog: 0, una: 0, nxt: 0, top: 0, wnd: 0, rcv: 0,
+        fin: 0, mss: 536, cwnd: 0, slow: SBUF, dup: 0, rto: 1000 * MS, timer: 0, tries: 0, mark: 0, sent: 0 }
+}
+fn no_net() -> Net {
+    Net { kind: 0, unit: 0, mac: 0, ip: 0, mask: 0, gw: 0, dns: 0, id: 0, port: 0, buf: 0, wait: 0, wlen: 0, wip: 0, nloop: 0, loops: [0; 16],
+        narp: 0, arp: [Arp { ip: 0, mac: 0 }; 16], s: [no_sock(); 32] }
+}
+
+fn n16(ram: [u8], at: u64) -> u64 { ram[at].to_u64() << 8 | ram[at + 1].to_u64() }
+fn n32(ram: [u8], at: u64) -> u64 { n16(ram, at) << 16 | n16(ram, at + 2) }
+/// Store `n` bytes in network order.
+fn wn(mut ram: [u8], at: u64, v: u64, n: u64) { for i in 0..n { ram[at + i] = (v >> ((n - 1 - i) * 8)).to_u8() } }
+
+/// One's-complement sum of `n` bytes at `at` on top of `start`; packets are never longer than a page.
+fn sum(ram: [u8], at: u64, n: u64, start: u64) -> u64 {
+    let s = start
+    let i: u64 = 0
+    while i + 2 <= n { s = s + n16(ram, at + i); i = i + 2 }
+    if i < n { s = s + (ram[at + i].to_u64() << 8) }
+    s = (s & 0xffff) + (s >> 16)
+    (s & 0xffff) + (s >> 16)
+}
+
+/// Checksum of the `n`-byte TCP or UDP packet at `at`, pseudo-header included; 0xffff when it is intact.
+fn l4_sum(ram: [u8], at: u64, n: u64, a: u64, b: u64, proto: u64) -> u64 {
+    sum(ram, at, n, (a >> 16) + (a & 0xffff) + (b >> 16) + (b & 0xffff) + proto + n)
+}
+
+fn fifo_copy(mut k: Kernel, mut ram: [u8], f: Fifo, pos: u64, pa: u64, n: u64, out: bool) -> Fifo fails { Errno } {
+    let g = f
+    let i: u64 = 0
+    while i < n {
+        let p = (pos + i) / PAGE % 16
+        let o = (pos + i) % PAGE
+        let c = std.num.min(n - i, PAGE - o)
+        if g.pg[p] == 0 { g.pg[p] = frame(mut k.f, mut ram)? }
+        if out { std.slice.copy_within(mut ram, g.pg[p] + o, pa + i, c) } else { std.slice.copy_within(mut ram, pa + i, g.pg[p] + o, c) }
+        i = i + c
+    }
+    g
+}
+
+/// Append to / take from the receive side of socket `s`; the caller checked the space.
+fn rx_put(mut k: Kernel, mut ram: [u8], s: u64, pa: u64, n: u64) fails { Errno } {
+    let f = k.net.s[s].rx
+    f = fifo_copy(mut k, mut ram, f, f.w, pa, n, true)?
+    f.w = f.w + n
+    k.net.s[s].rx = f
+}
+fn rx_get(mut k: Kernel, mut ram: [u8], s: u64, pa: u64, n: u64) fails { Errno } {
+    let f = k.net.s[s].rx
+    f = fifo_copy(mut k, mut ram, f, f.r, pa, n, false)?
+    f.r = f.r + n
+    k.net.s[s].rx = f
+}
+
+// ---- output ----
+
+/// A buffer for one outgoing packet, 0 when none is free: the packet is then simply lost.
+fn net_buf(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } {
+    k.net.buf = if CONFIG_VIRTIO_NET && k.net.kind == 1 { vnet_buf(mut k, mut ram) }
+        else if CONFIG_R8169 && k.net.kind == 2 { rtl_buf(mut k, mut ram) }
+        else { frame(mut k.f, mut ram) ?? 0 }
+    k.net.buf
+}
+
+/// Send the Ethernet frame of `n` bytes in the buffer from net_buf.
+fn net_send(mut k: Kernel, mut ram: [u8], n: u64) needs { Hw } {
+    let len = std.num.max(n, 60)
+    if n < 60 { std.slice.fill(mut ram[k.net.buf + n..k.net.buf + 60], 0u8) }
+    if CONFIG_VIRTIO_NET && k.net.kind == 1 { vnet_send(mut k, mut ram, len) }
+    else if CONFIG_R8169 && k.net.kind == 2 { rtl_send(mut k, mut ram, len) }
+    else { release(mut k.f, mut ram, k.net.buf) }
+}
+
+fn arp_send(mut k: Kernel, mut ram: [u8], op: u64, mac: u64, ip: u64) needs { Hw } {
+    let p = net_buf(mut k, mut ram)
+    if p == 0 { return }
+    wr(mut ram, p, if op == 1 { 0xffff_ffff_ffff } else { mac }, 6)
+    wr(mut ram, p + 6, k.net.mac, 6)
+    wn(mut ram, p + 12, 0x0806_0001_0800, 6)
+    wn(mut ram, p + 18, 0x0604 << 16 | op, 4)
+    wr(mut ram, p + 22, k.net.mac, 6)
+    wn(mut ram, p + 28, k.net.ip, 4)
+    wr(mut ram, p + 32, if op == 1 { 0 } else { mac }, 6)
+    wn(mut ram, p + 38, ip, 4)
+    net_send(mut k, mut ram, 42)
+}
+
+fn arp_find(k: Kernel, ip: u64) -> u64 {
+    for i in 0..16u64 { if k.net.arp[i].ip == ip { return k.net.arp[i].mac } }
+    0
+}
+
+/// Send the buffer from net_buf, which holds `n` bytes of `proto` payload after room for the headers, to `dst`.
+fn ip_send(mut k: Kernel, mut ram: [u8], proto: u64, dst: u64, n: u64) needs { Hw } {
+    let p = k.net.buf
+    let q = p + 14
+    let own = dst == k.net.ip && dst != 0 || dst >> 24 == 127
+    k.net.id = k.net.id + 1
+    wn(mut ram, q, 0x4500 << 16 | (n + 20), 4)
+    wn(mut ram, q + 4, (k.net.id & 0xffff) << 16 | 0x4000, 4)
+    wn(mut ram, q + 8, 64 << 24 | proto << 16, 4)
+    wn(mut ram, q + 12, if dst >> 24 == 127 { dst } else { k.net.ip }, 4)
+    wn(mut ram, q + 16, dst, 4)
+    wn(mut ram, q + 10, sum(ram, q, 20, 0) ^ 0xffff, 2)
+    wn(mut ram, p + 12, 0x0800, 2)
+    wr(mut ram, p + 6, k.net.mac, 6)
+    if own { // to ourselves: a copy waits for net_poll
+        if (try frame(mut k.f, mut ram)) is .Ok(c) {
+            if k.net.nloop == 16 { release(mut k.f, mut ram, c) } else {
+                std.slice.copy_within(mut ram, c, p, HEAD + n)
+                k.net.loops[k.net.nloop] = c | HEAD + n
+                k.net.nloop = k.net.nloop + 1
+            }
+        }
+        net_drop(mut k, mut ram)
+        return
+    }
+    let hop = if (dst ^ k.net.ip) & k.net.mask == 0 { dst } else { k.net.gw }
+    let mac = if dst == M32 || dst == k.net.ip | (k.net.mask ^ M32) { 0xffff_ffff_ffff } else { arp_find(k, hop) }
+    if mac != 0 {
+        wr(mut ram, p, mac, 6)
+        net_send(mut k, mut ram, HEAD + n)
+        return
+    }
+    if k.net.wait == 0 { k.net.wait = frame(mut k.f, mut ram) ?? 0 }
+    if k.net.wait != 0 { // the last packet for an unknown address waits, earlier ones are lost
+        std.slice.copy_within(mut ram, k.net.wait, p, HEAD + n)
+        k.net.wlen = HEAD + n
+        k.net.wip = hop
+    }
+    net_drop(mut k, mut ram)
+    arp_send(mut k, mut ram, 1, 0, hop)
+}
+
+/// Give back an unused buffer. The drivers hand the same one out again.
+fn net_drop(mut k: Kernel, mut ram: [u8]) { if k.net.kind == 0 { release(mut k.f, mut ram, k.net.buf) } }
+
+/// Source address packets to `dst` carry.
+fn src_ip(k: Kernel, dst: u64) -> u64 { if dst >> 24 == 127 { dst } else { k.net.ip } }
+
+// ---- input ----
+
+/// One received Ethernet frame of `n` bytes at `p`.
+fn net_rx(mut k: Kernel, mut ram: [u8], p: u64, n: u64) needs { Hw } {
+    if n < 42 { return }
+    if n16(ram, p + 12) == 0x0806 { arp_rx(mut k, mut ram, p); return }
+    let q = p + 14
+    let len = n16(ram, q + 2)
+    if n16(ram, p + 12) != 0x0800 || ram[q] != 0x45 || len < 20 || len > n - 14 || n32(ram, q + 4) & 0x3fff != 0 || sum(ram, q, 20, 0) != 0xffff { return }
+    let src = n32(ram, q + 12)
+    let dst = n32(ram, q + 16)
+    let mine = dst == k.net.ip || k.net.ip == 0 || dst >> 24 == 127
+    if !mine && dst != M32 && dst != k.net.ip | (k.net.mask ^ M32) { return }
+    let at = q + 20
+    let m = len - 20
+    let proto = ram[q + 9].to_u64()
+    if proto == ICMP && mine && m >= 8 && sum(ram, at, m, 0) == 0xffff { icmp_rx(mut k, mut ram, src, at, m) }
+    if proto == UDP && m >= 8 && n16(ram, at + 4) >= 8 && n16(ram, at + 4) <= m && (n16(ram, at + 6) == 0 || l4_sum(ram, at, n16(ram, at + 4), src, dst, UDP) == 0xffff) {
+        for s in 0..NSOCK {
+            let c = k.net.s[s]
+            if c.proto == UDP && c.lport == n16(ram, at + 2) && (c.rip == 0 || c.rip == src && c.rport == n16(ram, at)) {
+                datagram(mut k, mut ram, s, src, n16(ram, at), at + 8, n16(ram, at + 4) - 8)
+                break
+            }
+        }
+    }
+    if proto == TCP && mine && m >= 20 && l4_sum(ram, at, m, src, dst, TCP) == 0xffff { tcp_rx(mut k, mut ram, src, at, m) }
+}
+
+fn arp_rx(mut k: Kernel, mut ram: [u8], p: u64) needs { Hw } {
+    let ip = n32(ram, p + 28)
+    let mac = r64(ram, p + 22) & 0xffff_ffff_ffff
+    if n32(ram, p + 14) != 0x0001_0800 || n32(ram, p + 38) != k.net.ip || k.net.ip == 0 || ip == 0 { return }
+    let i: u64 = 0
+    while i < 16 && k.net.arp[i].ip != ip { i = i + 1 }
+    if i == 16 { i = k.net.narp % 16; k.net.narp = k.net.narp + 1 }
+    k.net.arp[i] = Arp { ip, mac }
+    if n16(ram, p + 20) == 1 { arp_send(mut k, mut ram, 2, mac, ip) }
+    if k.net.wlen != 0 && k.net.wip == ip {
+        let b = net_buf(mut k, mut ram)
+        if b == 0 { return }
+        let n = k.net.wlen
+        k.net.wlen = 0
+        std.slice.copy_within(mut ram, b, k.net.wait, n)
+        wr(mut ram, b, mac, 6)
+        net_send(mut k, mut ram, n)
+    }
+}
+
+fn icmp_rx(mut k: Kernel, mut ram: [u8], src: u64, at: u64, n: u64) needs { Hw } {
+    if ram[at] == 8 && n <= 1480 { // echo request
+        let p = net_buf(mut k, mut ram)
+        if p == 0 { return }
+        std.slice.copy_within(mut ram, p + HEAD, at, n)
+        wn(mut ram, p + HEAD, 0, 4)
+        wn(mut ram, p + HEAD + 2, sum(ram, p + HEAD, n, 0) ^ 0xffff, 2)
+        ip_send(mut k, mut ram, ICMP, src, n)
+    }
+    if ram[at] == 0 {
+        for s in 0..NSOCK { if k.net.s[s].proto == ICMP && k.net.s[s].lport == n16(ram, at + 4) { datagram(mut k, mut ram, s, src, 0, at, n) } }
+    }
+}
+
+/// Queue a datagram on socket `s`, unless it is full.
+fn datagram(mut k: Kernel, mut ram: [u8], s: u64, ip: u64, port: u64, pa: u64, n: u64) {
+    let f = k.net.s[s].rx
+    if f.w - f.r + n + 8 > SBUF { return }
+    let t = k.scratch + 1024
+    wr(mut ram, t, n | port << 16 | ip << 32, 8)
+    if (try rx_put(mut k, mut ram, s, t, 8)) is .Err(_) { return }
+    if (try rx_put(mut k, mut ram, s, pa, n)) is .Err(_) { k.net.s[s].rx = Fifo { w: f.w, ..k.net.s[s].rx } }
+}
+
+/// Timers, the loopback queue and the driver; runs on every interrupt and after every socket call.
+fn net_poll(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    if CONFIG_VIRTIO_NET && k.net.kind == 1 { vnet_poll(mut k, mut ram) }
+    if CONFIG_R8169 && k.net.kind == 2 { rtl_poll(mut k, mut ram) }
+    let rounds: u64 = 0
+    while k.net.nloop != 0 && rounds < 64 {
+        let v = k.net.loops[0]
+        k.net.nloop = k.net.nloop - 1
+        for i in 0..k.net.nloop { k.net.loops[i] = k.net.loops[i + 1] }
+        net_rx(mut k, mut ram, v & ADDR, v & 4095)
+        release(mut k.f, mut ram, v & ADDR)
+        rounds = rounds + 1
+    }
+    let t = now(k)
+    for s in 0..NSOCK { if k.net.s[s].proto == TCP && k.net.s[s].timer != 0 && t >= k.net.s[s].timer { tcp_timer(mut k, mut ram, s) } }
+}
+
+// ---- sockets ----
+
+fn sock_new(mut k: Kernel, mut ram: [u8], proto: u64) -> u64 fails { Errno } {
+    for i in 0..NSOCK { if k.net.s[i].proto == 0 { k.net.s[i] = no_sock(); k.net.s[i].proto = proto; return i } }
+    for i in 0..NSOCK { if k.net.s[i].state == TIME_WAIT && k.net.s[i].open == 0 { sock_free(mut k, mut ram, i); k.net.s[i].proto = proto; return i } }
+    fail Errno { e: ENOBUFS }
+}
+const ENOBUFS: u64 = 55
+
+fn sock_free(mut k: Kernel, mut ram: [u8], s: u64) {
+    for i in 0..16u64 {
+        if k.net.s[s].rx.pg[i] != 0 { release(mut k.f, mut ram, k.net.s[s].rx.pg[i]) }
+        if k.net.s[s].tx.pg[i] != 0 { release(mut k.f, mut ram, k.net.s[s].tx.pg[i]) }
+    }
+    k.net.s[s] = no_sock()
+}
+
+/// A free local port for `proto`, or `want` itself if nobody has it.
+fn port_for(mut k: Kernel, proto: u64, want: u64) -> u64 fails { Errno } {
+    for _ in 0..256u64 {
+        k.net.port = k.net.port + 1
+        let p = if want != 0 { want } else { 49152 + k.net.port % 16384 }
+        let busy = false
+        for i in 0..NSOCK { let c = k.net.s[i]; if c.proto == proto && c.lport == p && (c.open != 0 || c.state != TIME_WAIT) && c.from == 0 && c.rip == 0 { busy = true } }
+        if !busy { return p }
+        if want != 0 { fail Errno { e: 48 } } // EADDRINUSE
+    }
+    fail Errno { e: EAGAIN }
+}
+
+/// Socket index behind descriptor `fd`.
+fn sock_of(k: Kernel, fd: u64) -> u64 fails { Errno } {
+    let nd = k.nodes[k.files[fd_file(k, fd)?].node]
+    if nd.kind != SOCK { fail Errno { e: 38 } } // ENOTSOCK
+    nd.base
+}
+
+fn sock_fd(mut k: Kernel, mut ram: [u8], s: u64, fl: u64) -> u64 fails { Errno } {
+    let n = node_new(mut k, mut ram, NONE, NONE, b"", SOCK, s, 0)?
+    k.net.s[s].open = 1
+    fd_open(mut k, n, 2 | (if fl & 0x20000000 != 0 { 4 } else { 0 }) | (if fl & 0x10000000 != 0 { 0x100000 } else { 0 }))?
+}
+
+/// The address in the user's sockaddr_in at `va`, as ip << 16 | port.
+fn addr_in(mut k: Kernel, mut ram: [u8], va: u64, len: u64) -> u64 fails { Errno } {
+    if len < 8 { fail Errno { e: EINVAL } }
+    let v = uget(mut k, mut ram, va, 0)?
+    if v >> 8 & 255 != 2 { fail Errno { e: 47 } } // EAFNOSUPPORT
+    let t = k.scratch + 1024
+    n32(ram, t + 4) << 16 | n16(ram, t + 2)
+}
+
+/// Store a sockaddr_in and its length for the user; either pointer may be 0.
+fn addr_out(mut k: Kernel, mut ram: [u8], va: u64, lenp: u64, ip: u64, port: u64) fails { Errno } {
+    if va == 0 { return }
+    let s = k.scratch
+    wr(mut ram, s, 0x0210, 8)
+    wr(mut ram, s + 8, 0, 8)
+    wn(mut ram, s + 2, port, 2)
+    wn(mut ram, s + 4, ip, 4)
+    give(mut k, mut ram, va, 16)?
+    if lenp != 0 { given(mut k, mut ram, lenp, 16, 4)? }
+}
+
+fn socket(mut k: Kernel, mut ram: [u8], dom: u64, kind: u64, proto: u64) -> u64 fails { Errno } {
+    if dom != 2 { fail Errno { e: 47 } }
+    let p = match kind & 15 { 1 => TCP, 2 => if proto == ICMP { ICMP } else { UDP }, _ => fail Errno { e: 44 } } // ESOCKTNOSUPPORT
+    let s = sock_new(mut k, mut ram, p)?
+    if p == ICMP { k.net.s[s].lport = port_for(mut k, p, 0)? }
+    sock_fd(mut k, mut ram, s, kind)?
+}
+
+fn bind(mut k: Kernel, mut ram: [u8], fd: u64, va: u64, len: u64) fails { Errno } {
+    let s = sock_of(k, fd)?
+    let a = addr_in(mut k, mut ram, va, len)?
+    if k.net.s[s].lport != 0 { fail Errno { e: EINVAL } }
+    k.net.s[s].lport = port_for(mut k, k.net.s[s].proto, a & 0xffff)?
+}
+
+fn sock_err(mut k: Kernel, s: u64) fails { Errno } {
+    let e = k.net.s[s].err
+    k.net.s[s].err = 0
+    if e != 0 { fail Errno { e } }
+}
+
+fn connect(mut k: Kernel, mut ram: [u8], fd: u64, va: u64, len: u64) needs { Hw } fails { Errno } {
+    let s = sock_of(k, fd)?
+    let a = addr_in(mut k, mut ram, va, len)?
+    if k.net.s[s].proto != TCP {
+        if k.net.s[s].lport == 0 { k.net.s[s].lport = port_for(mut k, UDP, 0)? }
+        k.net.s[s].rip = a >> 16
+        k.net.s[s].rport = a & 0xffff
+        return
+    }
+    sock_err(mut k, s)?
+    let st = k.net.s[s].state
+    if st > SYN_RCVD {
+        if k.net.s[s].calls == 0 { fail Errno { e: 56 } } // EISCONN, unless a blocked connect waited for this
+        k.net.s[s].calls = 0
+        return
+    }
+    if st == LISTEN { fail Errno { e: 45 } }
+    if st == CLOSED {
+        if k.net.ip == 0 && a >> 40 != 127 { fail Errno { e: 51 } } // ENETUNREACH
+        if k.net.s[s].lport == 0 { k.net.s[s].lport = port_for(mut k, TCP, 0)? }
+        k.net.s[s].rip = a >> 16
+        k.net.s[s].rport = a & 0xffff
+        k.net.s[s].una = rnd(mut k.rng) & M32
+        k.net.s[s].nxt = (k.net.s[s].una + 1) & M32
+        k.net.s[s].top = k.net.s[s].nxt
+        k.net.s[s].state = SYN_SENT
+        tcp_seg(mut k, mut ram, s, k.net.s[s].una, 0, SYN)
+        tcp_arm(mut k, s)
+        net_poll(mut k, mut ram)
+        if k.net.s[s].state > SYN_RCVD { return }
+        sock_err(mut k, s)?
+    }
+    if k.files[fd_file(k, fd)?].mode & 4 != 0 { fail Errno { e: 36 } } // EINPROGRESS
+    k.net.s[s].calls = 1
+    fail Errno { e: BLOCK }
+}
+
+fn listen(mut k: Kernel, fd: u64, n: u64) fails { Errno } {
+    let s = sock_of(k, fd)?
+    if k.net.s[s].proto != TCP || k.net.s[s].state > LISTEN || k.net.s[s].lport == 0 { fail Errno { e: EINVAL } }
+    k.net.s[s].state = LISTEN
+    k.net.s[s].backlog = std.num.clamp(n, 1, 8)
+}
+
+/// Index of a connection ready to be accepted on `s`, or NSOCK.
+fn pending(k: Kernel, s: u64) -> u64 {
+    for i in 0..NSOCK { if k.net.s[i].from == s + 1 && k.net.s[i].state > SYN_RCVD { return i } }
+    NSOCK
+}
+
+fn accept(mut k: Kernel, mut ram: [u8], fd: u64, va: u64, lenp: u64, fl: u64) -> u64 fails { Errno } {
+    let s = sock_of(k, fd)?
+    if k.net.s[s].state != LISTEN { fail Errno { e: EINVAL } }
+    let c = pending(k, s)
+    if c == NSOCK { fail Errno { e: if k.files[fd_file(k, fd)?].mode & 4 != 0 { EAGAIN } else { BLOCK } } }
+    let new = sock_fd(mut k, mut ram, c, fl)?
+    k.net.s[c].from = 0
+    addr_out(mut k, mut ram, va, lenp, k.net.s[c].rip, k.net.s[c].rport)?
+    new
+}
+
+fn sendto(mut k: Kernel, mut ram: [u8], a: [u64; 6]) -> u64 needs { Hw } fails { Errno } {
+    let s = sock_of(k, a[0])?
+    let n = a[2]
+    if k.net.s[s].proto == TCP { return rw(mut k, mut ram, fd_file(k, a[0])?, a[1], n, true)? }
+    let to = if a[4] != 0 { addr_in(mut k, mut ram, a[4], a[5])? } else { k.net.s[s].rip << 16 | k.net.s[s].rport }
+    if to >> 16 == 0 { fail Errno { e: 39 } } // EDESTADDRREQ
+    dgram_send(mut k, mut ram, s, a[1], n, to, true)?
+    n
+}
+
+/// Send one datagram from user memory (`user`) or physical memory at `va`.
+fn dgram_send(mut k: Kernel, mut ram: [u8], s: u64, va: u64, n: u64, to: u64, user: bool) needs { Hw } fails { Errno } {
+    let c = k.net.s[s]
+    let ip = to >> 16
+    if n > 1472 { fail Errno { e: 40 } } // EMSGSIZE: no fragmentation
+    if k.net.ip == 0 && ip != M32 && ip >> 24 != 127 { fail Errno { e: 51 } }
+    if c.proto == ICMP && n < 8 { fail Errno { e: EINVAL } }
+    if c.proto == UDP && c.lport == 0 { k.net.s[s].lport = port_for(mut k, UDP, 0)? }
+    let p = net_buf(mut k, mut ram)
+    if p == 0 { fail Errno { e: ENOBUFS } }
+    let at = p + HEAD + (if c.proto == UDP { 8 } else { 0 })
+    if user {
+        try { ucopy(mut k.f, mut ram, k.procs[me(k)].root, va, at, n, false)? } catch { Errno { e } => { net_drop(mut k, mut ram); fail Errno { e } } }
+    } else { std.slice.copy_within(mut ram, at, va, n) }
+    if c.proto == ICMP { // an echo request; the id is the socket's
+        wn(mut ram, at + 2, 0, 2)
+        wn(mut ram, at + 4, c.lport, 2)
+        wn(mut ram, at + 2, sum(ram, at, n, 0) ^ 0xffff, 2)
+        ip_send(mut k, mut ram, ICMP, ip, n)
+    } else {
+        let h = p + HEAD
+        wn(mut ram, h, k.net.s[s].lport, 2)
+        wn(mut ram, h + 2, to & 0xffff, 2)
+        wn(mut ram, h + 4, (n + 8) << 16, 4)
+        let c = l4_sum(ram, h, n + 8, src_ip(k, ip), ip, UDP) ^ 0xffff
+        wn(mut ram, h + 6, if c == 0 { 0xffff } else { c }, 2)
+        ip_send(mut k, mut ram, UDP, ip, n + 8)
+    }
+    net_poll(mut k, mut ram)
+}
+
+/// Head of the first queued datagram as (length, port, address).
+fn dgram_head(mut k: Kernel, mut ram: [u8], s: u64) -> (u64, u64, u64) fails { Errno } {
+    if k.net.s[s].rx.r == k.net.s[s].rx.w { fail Errno { e: BLOCK } }
+    let t = k.scratch + 1024
+    rx_get(mut k, mut ram, s, t, 8)?
+    let v = r64(ram, t)
+    (v & 0xffff, v >> 16 & 0xffff, v >> 32)
+}
+
+fn recvfrom(mut k: Kernel, mut ram: [u8], a: [u64; 6]) -> u64 needs { Hw } fails { Errno } {
+    let s = sock_of(k, a[0])?
+    let fi = fd_file(k, a[0])?
+    if k.net.s[s].proto == TCP {
+        let old = k.files[fi].mode
+        if a[3] & 0x80 != 0 { k.files[fi].mode = old | 4 } // MSG_DONTWAIT
+        let r = try { (0u64, rw(mut k, mut ram, fi, a[1], a[2], false)?) } catch { Errno { e } => (1u64, e) }
+        k.files[fi].mode = old
+        if r.0 != 0 { fail Errno { e: r.1 } }
+        return r.1
+    }
+    let (n, port, ip) = try { dgram_head(mut k, mut ram, s)? }
+        catch { Errno { e } => fail Errno { e: if e == BLOCK && (k.files[fi].mode & 4 != 0 || a[3] & 0x80 != 0) { EAGAIN } else { e } } }
+    let end = k.net.s[s].rx.r + n
+    let want = std.num.min(n, a[2])
+    let i: u64 = 0
+    while i < want {
+        let pa = try { user_pa(mut k.f, mut ram, k.procs[me(k)].root, a[1] + i, true)? } catch { Errno { e } => { k.net.s[s].rx.r = end; fail Errno { e } } }
+        let m = std.num.min(want - i, PAGE - (pa & 4095))
+        rx_get(mut k, mut ram, s, pa, m)?
+        i = i + m
+    }
+    k.net.s[s].rx.r = end
+    addr_out(mut k, mut ram, a[4], a[5], ip, port)?
+    want
+}
+
+/// setsockopt is accepted for the options that need no action here; getsockopt knows SO_ERROR and SO_TYPE.
+fn sockopt(mut k: Kernel, mut ram: [u8], fd: u64, level: u64, opt: u64, va: u64, lenp: u64, set: bool) fails { Errno } {
+    let s = sock_of(k, fd)?
+    if set {
+        // SO_REUSEADDR, KEEPALIVE, BROADCAST, REUSEPORT, SNDBUF, RCVBUF, and TCP_NODELAY, which is always on
+        if level == 0xffff && (opt == 4 || opt == 8 || opt == 0x20 || opt == 0x200 || opt == 0x1001 || opt == 0x1002) || level == 6 && opt == 1 { return }
+        fail Errno { e: 42 } // ENOPROTOOPT
+    }
+    let v: u64 = 0
+    if level == 0xffff && opt == 0x1007 { v = k.net.s[s].err; k.net.s[s].err = 0 }
+    else if level == 0xffff && opt == 0x1008 { v = if k.net.s[s].proto == TCP { 1 } else { 2 } }
+    else { fail Errno { e: 42 } }
+    given(mut k, mut ram, va, v, 4)?
+    given(mut k, mut ram, lenp, 4, 4)?
+}
+
+/// read and write on a socket: up to `n` bytes at physical `pa`.
+fn sock_io(mut k: Kernel, mut ram: [u8], s: u64, pa: u64, n: u64, out: bool) -> u64 needs { Hw } fails { Errno } {
+    let c = k.net.s[s]
+    if c.proto != TCP {
+        if out {
+            if c.rip == 0 { fail Errno { e: 39 } }
+            dgram_send(mut k, mut ram, s, pa, n, c.rip << 16 | c.rport, false)?
+            return n
+        }
+        let (len, _, _) = dgram_head(mut k, mut ram, s)?
+        let end = k.net.s[s].rx.r + len
+        let m = std.num.min(len, n)
+        rx_get(mut k, mut ram, s, pa, m)?
+        k.net.s[s].rx.r = end
+        return m
+    }
+    if out {
+        sock_err(mut k, s)?
+        if c.fin & 1 != 0 || c.state != ESTABLISHED && c.state != CLOSE_WAIT { fail Errno { e: if c.state == SYN_SENT { BLOCK } else { EPIPE } } }
+        let m = std.num.min(n, SBUF - (c.tx.w - c.tx.r))
+        if m == 0 { fail Errno { e: BLOCK } }
+        let f = fifo_copy(mut k, mut ram, c.tx, c.tx.w, pa, m, true)?
+        f.w = f.w + m
+        k.net.s[s].tx = f
+        tcp_out(mut k, mut ram, s, false)
+        net_poll(mut k, mut ram)
+        return m
+    }
+    let have = c.rx.w - c.rx.r
+    if have == 0 {
+        sock_err(mut k, s)?
+        if c.fin & 2 != 0 || c.state == CLOSED { return 0 }
+        fail Errno { e: if c.state == LISTEN { 57 } else { BLOCK } }
+    }
+    let m = std.num.min(n, have)
+    rx_get(mut k, mut ram, s, pa, m)?
+    // tell a peer that ran into a closed window
+    if SBUF - have < 4096 && SBUF - have + m >= 4096 || have == SBUF { tcp_out(mut k, mut ram, s, true) }
+    m
+}
+
+/// POLL* bits of socket `s`.
+fn sock_ready(k: Kernel, s: u64) -> u64 {
+    let c = k.net.s[s]
+    let data = c.rx.r != c.rx.w || c.err != 0
+    if c.proto != TCP { return POLLOUT | (if data { POLLIN } else { 0 }) }
+    if c.state == LISTEN { return if pending(k, s) != NSOCK { POLLIN } else { 0 } }
+    (if data || c.fin & 2 != 0 || c.state == CLOSED { POLLIN } else { 0 }) |
+        (if (c.state == ESTABLISHED || c.state == CLOSE_WAIT) && c.tx.w - c.tx.r < SBUF || c.err != 0 { POLLOUT } else { 0 }) |
+        (if c.state == CLOSED { POLLHUP } else { 0 })
+}
+
+/// The last descriptor went away.
+fn sock_close(mut k: Kernel, mut ram: [u8], s: u64) needs { Hw } {
+    k.net.s[s].open = 0
+    let st = k.net.s[s].state
+    if st == LISTEN { for i in 0..NSOCK { if k.net.s[i].from == s + 1 { tcp_seg(mut k, mut ram, i, k.net.s[i].nxt, 0, RST | ACK); sock_free(mut k, mut ram, i) } } }
+    if k.net.s[s].proto != TCP || st < SYN_RCVD || st == TIME_WAIT && k.net.s[s].timer == 0 { sock_free(mut k, mut ram, s); return }
+    tcp_shut(mut k, mut ram, s)
+    if k.net.s[s].state == FIN_WAIT2 { k.net.s[s].timer = now(k) + 60_000 * MS }
+    net_poll(mut k, mut ram)
+}
+
+/// struct netif { u8 mac[6], kind, link; u32 ip, mask, gw, dns; } in host order: read it, or set the addresses.
+fn net_conf(mut k: Kernel, mut ram: [u8], va: u64, set: bool) needs { Hw } fails { Errno } {
+    let s = k.scratch
+    if set {
+        ucopy(mut k.f, mut ram, k.procs[me(k)].root, va, s, 24, false)?
+        k.net.ip = r32(ram, s + 8)
+        k.net.mask = r32(ram, s + 12)
+        k.net.gw = r32(ram, s + 16)
+        k.net.dns = r32(ram, s + 20)
+        return
+    }
+    let link = if CONFIG_R8169 && k.net.kind == 2 { rtl_link(k) } else if k.net.kind == 1 { 1 } else { 0 }
+    wr(mut ram, s, k.net.mac | k.net.kind << 48 | link << 56, 8)
+    wr(mut ram, s + 8, k.net.ip | k.net.mask << 32, 8)
+    wr(mut ram, s + 16, k.net.gw | k.net.dns << 32, 8)
+    give(mut k, mut ram, va, 24)?
+}
+
+fn shutdown(mut k: Kernel, mut ram: [u8], fd: u64, how: u64) needs { Hw } fails { Errno } {
+    let s = sock_of(k, fd)?
+    if k.net.s[s].proto != TCP || k.net.s[s].state < ESTABLISHED { fail Errno { e: 57 } }
+    if how != 0 { tcp_shut(mut k, mut ram, s); net_poll(mut k, mut ram) }
+}
+
+/// The socket calls after socket(2), in native order: bind listen accept connect sendto recvfrom sockopt. The last
+/// takes (fd, level, option, value, length); a level with bit 31 set asks for the value instead.
+fn net_call(mut k: Kernel, mut ram: [u8], op: u64, a: [u64; 6]) -> u64 needs { Hw } fails { Errno } {
+    match op {
+        0 => bind(mut k, mut ram, a[0], a[1], a[2])?,
+        1 => listen(mut k, a[0], a[1])?,
+        2 => return accept(mut k, mut ram, a[0], a[1], a[2], a[3])?,
+        3 => connect(mut k, mut ram, a[0], a[1], a[2])?,
+        4 => return sendto(mut k, mut ram, a)?,
+        5 => return recvfrom(mut k, mut ram, a)?,
+        _ => {
+            if a[1] == 1 << 31 { shutdown(mut k, mut ram, a[0], a[2])? }
+            else { sockopt(mut k, mut ram, a[0], a[1] & 0x7fff_ffff, a[2], a[3], a[4], a[1] >> 31 & 1 == 0)? }
+        }
+    }
+    0
+}

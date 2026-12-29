@@ -2,7 +2,7 @@
 
 ## Stage 3 (branch `sanguinalis-stage3`)
 
-Next step: milestone 6, virtio-net, r8169 and the TCP/IP stack.
+Next step: milestone 7, Intel HDA audio behind `/dev/audio0`.
 
 Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
 
@@ -13,6 +13,7 @@ Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
 | 3 preemption, >4 GiB memory, UEFI, ACPI, PCI | 38348 | 544 | 239424 | 50256 | 53392 | 544 | 239424 | 62544 | `scripts/test.sh` 26 of 26, `scripts/smoke.sh` 23 of 23: `stress` (8 children, 0 leaked frames) on PVH and UEFI, 128 MiB to 16 GiB |
 | 4 block drivers, ext2 `/data`, GPT image | 72192 | 592 | 403264 | 83072 | 89230 | 592 | 403264 | 99456 | `scripts/test.sh` 28 of 28, `scripts/smoke.sh` 26 of 26. `scripts/disk_test.sh` writes, powers off, checks with `e2fsck`, boots again and compares, on virtio-blk, NVMe and USB storage (16 MiB data: image 60817408 bytes) |
 | 5 USB HID, virtio-input, `/dev/input0` | 76608 | 592 | 403264 | 87168 | 93666 | 592 | 403264 | 103552 | `scripts/test.sh` 31 of 31, `scripts/smoke.sh` 31 of 31. `scripts/input_test.py` sends keys, movement, buttons and wheel through USB and virtio devices, and hot-plugs a keyboard, with QEMU's PS/2 controller switched off |
+| 6 virtio-net, r8169, IPv4/TCP/UDP, sockets | 98421 | 592 | 403264 | 107648 | 116389 | 592 | 403264 | 124032 | `scripts/test.sh` 34 of 34 (TCP under random loss and reordering, malformed packets, 12 seeds each), `scripts/smoke.sh` 33 of 33. `scripts/net_test.py`: DHCP, ping, DNS, 3 MB HTTP download and three parallel uploads, compared byte for byte, on virtio-net and on the r8169 driver with an RTL8139C+ |
 
 ## Stage 2 record
 

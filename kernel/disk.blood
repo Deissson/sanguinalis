@@ -91,6 +91,7 @@ fn probe(mut k: Kernel, mut ram: [u8]) needs { Hw } {
         try {
             if d.id & 0xffff == 0x1af4 { virtio_probe(mut k, mut ram, d)? }
             else if CONFIG_NVME && d.class == 0x010802 { nvme_open(mut k, mut ram, d)? }
+            else if CONFIG_NET && CONFIG_R8169 && k.net.kind == 0 && is_rtl(d.id) { rtl_open(mut k, mut ram, d)? }
             else if XHCI && d.class == 0x0c0330 { xhci_open(mut k, mut ram, d)? }
         } catch { Errno { e } => {
             puts(b"pci ")

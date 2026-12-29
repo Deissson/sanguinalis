@@ -92,13 +92,14 @@ fn virtio_probe(mut k: Kernel, mut ram: [u8], d: Pci) needs { Hw } fails { Errno
     let kind = if id >= 0x1040 { id - 0x1040 } else { match id { 0x1000 => 1, 0x1001 => 2, _ => 0 } }
     let slot = k.nvio
     if slot == 8 { return }
-    if !(CONFIG_VIRTIO_BLK && kind == 2 || CONFIG_VIRTIO_INPUT && kind == 18) { return }
-    let v = virtio_open(mut k, mut ram, d, if kind == 2 { 1 << 9 } else { 0 })?
+    if !(CONFIG_VIRTIO_BLK && kind == 2 || CONFIG_VIRTIO_INPUT && kind == 18 || CONFIG_NET && CONFIG_VIRTIO_NET && kind == 1 && k.net.kind == 0) { return }
+    let v = virtio_open(mut k, mut ram, d, match kind { 1 => 1 << 5, 2 => 1 << 9, _ => 0 })?
     v.kind = kind
     k.vio[slot] = v
     k.nvio = slot + 1
     if CONFIG_VIRTIO_BLK && kind == 2 { disk_add(mut k, mut ram, VIRTIO, slot, Hw.mmio_r(v.dev, 4) | Hw.mmio_r(v.dev + 4, 4) << 32) }
     if CONFIG_VIRTIO_INPUT && kind == 18 { vinput_open(mut k, mut ram, slot) }
+    if CONFIG_NET && CONFIG_VIRTIO_NET && kind == 1 { vnet_open(mut k, mut ram, slot)? }
 }
 
 fn virtio_poll(mut k: Kernel, mut ram: [u8]) needs { Hw } {
@@ -121,4 +122,58 @@ fn vblk_io(mut k: Kernel, mut ram: [u8], u: u64, op: u64, lba: u64, pa: u64) nee
     let t = now(k)
     while vq_done(mut ram, mut k.vio[u].q[0]).0 == NONE32 { if late(k, t, 10_000 * MS) { fail Errno { e: EIO } } }
     if ram[h + 16] != 0 { fail Errno { e: EIO } }
+}
+
+/// Network device: 32 receive buffers and 32 transmit buffers of half a page, each with the 12-byte header in front.
+/// The receive queue owns pages 0..16 of `vnet`, the transmit queue the rest; a descriptor's index is its buffer's.
+fn vnet_open(mut k: Kernel, mut ram: [u8], slot: u64) needs { Hw } fails { Errno } {
+    let v = k.vio[slot]
+    if v.q[0].n < 32 || v.q[1].n < 32 { fail Errno { e: ENODEV } }
+    for i in 0..32u64 { k.vnet[i] = frame(mut k.f, mut ram)? }
+    k.net.mac = Hw.mmio_r(v.dev, 4) | Hw.mmio_r(v.dev + 4, 2) << 32
+    k.net.kind = 1
+    k.net.unit = slot
+    k.vio[slot].q[1].free = M32 // a bit per idle transmit buffer
+    for i in 0..32u64 { vnet_arm(k, mut ram, i) }
+    puts(b"net: virtio\n")
+}
+
+fn vnet_at(k: Kernel, i: u64) -> u64 { k.vnet[i / 2] + i % 2 * 2048 }
+
+fn vnet_arm(k: Kernel, mut ram: [u8], i: u64) needs { Hw } {
+    let q = k.vio[k.net.unit].q[0]
+    vq_desc(mut ram, q, i, vnet_at(k, i), 2048, 2, 0)
+    vq_go(mut ram, q, 0, i)
+}
+
+fn vnet_buf(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } {
+    let u = k.net.unit
+    while true {
+        let (i, _) = vq_done(mut ram, mut k.vio[u].q[1])
+        if i >= 32 { break }
+        k.vio[u].q[1].free = k.vio[u].q[1].free | 1 << i
+    }
+    for i in 0..32u64 { if k.vio[u].q[1].free >> i & 1 != 0 { k.vio[u].s[0] = i; return vnet_at(k, 32 + i) + 12 } }
+    0
+}
+
+/// Send `n` bytes in the buffer vnet_buf chose.
+fn vnet_send(mut k: Kernel, mut ram: [u8], n: u64) needs { Hw } {
+    let u = k.net.unit
+    let i = k.vio[u].s[0]
+    let pa = vnet_at(k, 32 + i)
+    std.slice.fill(mut ram[pa..pa + 12], 0u8)
+    k.vio[u].q[1].free = k.vio[u].q[1].free ^ 1 << i
+    let q = k.vio[u].q[1]
+    vq_desc(mut ram, q, i, pa, n + 12, 0, 0)
+    vq_go(mut ram, q, 1, i)
+}
+
+fn vnet_poll(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    for _ in 0..64u64 {
+        let (i, n) = vq_done(mut ram, mut k.vio[k.net.unit].q[0])
+        if i >= 32 { break }
+        if n > 12 && n <= 2048 { net_rx(mut k, mut ram, vnet_at(k, i) + 12, n - 12) }
+        vnet_arm(k, mut ram, i)
+    }
 }

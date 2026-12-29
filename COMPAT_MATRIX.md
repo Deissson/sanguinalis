@@ -15,7 +15,7 @@ Numbers and structures: `user/include/sanguinalis/syscall.h` and `sanguinalis.h`
 | 24–26 | mkdir, unlink (files and empty directories), rename | Implemented |
 | 27, 28 | sync, power (1 off, 0 reset) | Implemented |
 | 29, 38 | info, setpgid | Implemented |
-| 30–37 | sockets | ENOSYS |
+| 30–37 | socket, bind, listen, accept, connect, sendto, recvfrom, sockopt (options, `shutdown`) | Implemented: IPv4 TCP, UDP, ICMP echo |
 
 There are no native signal handlers: a signal ends the process or is ignored.
 
@@ -44,6 +44,10 @@ There are no native signal handlers: a signal ends the process or is ignored.
 | 33, 489 | access, faccessat | Partial | existence only |
 | 37 | kill | Partial | pid, group, everyone; no permissions |
 | 54 | ioctl | Partial | terminals (`termios`, window size, foreground group, pty naming), `FIONBIO`, `FIOCLEX`, `FIONREAD`; ENOTTY otherwise |
+| 97, 98, 104, 106, 30, 541, 134 | socket, connect, bind, listen, accept, accept4, shutdown | Implemented | AF_INET stream and datagram, `SOCK_CLOEXEC`, `SOCK_NONBLOCK`; other families EAFNOSUPPORT |
+| 133, 29 | sendto, recvfrom | Partial | `MSG_DONTWAIT`; other flags are ignored; datagrams up to 1472 bytes |
+| 105, 118 | setsockopt, getsockopt | Partial | common options accepted without effect; `SO_ERROR`, `SO_TYPE` |
+| 31, 32 | getpeername, getsockname | Implemented | |
 | 41, 90 | dup, dup2 | Implemented | |
 | 49 | getlogin | Stub | "root" |
 | 53 | sigaltstack | Stub | accepted, always reported disabled; handlers use the current stack |
@@ -83,7 +87,7 @@ There are no native signal handlers: a signal ends the process or is ignored.
 
 `uname(3)` works through `__sysctl`; `getcwd(3)` through `__getcwd`; FreeBSD 15 has no separate `uname` call.
 
-ENOSYS seen while running the programs below (none stopped them): 97 socket, 133 sendto, 592 exterrctl, and the Capsicum calls 516, 533, 534, 536. `tests/abi.c` calls 700 on purpose.
+ENOSYS seen while running the programs below (none stopped them): 592 exterrctl, and the Capsicum calls 516, 533, 534, 536. `tests/abi.c` calls 700 on purpose.
 
 ## Loader and process start-up
 
@@ -119,5 +123,5 @@ One CPU, 250 Hz preemption. RAM up to 512 GiB (tested to 16 GiB). 32 processes, 
 | `/usr/sbin/nologin` (static) | **untouched** 15.0 release binary | status 1, as on FreeBSD |
 | `/usr/bin/env`, `/bin/ls`, `/bin/sh`, `/bin/pwd`, `/bin/cat` (dynamic) | **untouched** 15.0 release binaries with the release's `ld-elf.so.1` and libraries | pass |
 | `echo`, `ls`, `cat`, `pwd`, `uname`, `sh` (static) | unmodified 15.0 sources linked with the official 15.0 `libc.a`; `sh` without line editing | pass: pipes, redirection, traps, subshells, background jobs |
-| `abi`, `dyn` | `tests/abi.c` (92 checks), `tests/dyn.c` (24 checks, dynamic) | 0 failed |
+| `abi`, `dyn` | `tests/abi.c` (92 checks), `tests/dyn.c` (29 checks, dynamic) | 0 failed |
 | `sh`, `echo`, `cat`, … (native) | `user/bin`, built by `x86_64-unknown-sanguinalis-cc` | pass, in both kernels |

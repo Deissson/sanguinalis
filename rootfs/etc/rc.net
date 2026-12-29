@@ -1,0 +1,3 @@
+dhcp && ifconfig
+ping -c 3 10.0.2.2
+ping -c 2 127.0.0.1

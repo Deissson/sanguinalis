@@ -1,0 +1,104 @@
+/// Realtek gigabit Ethernet (RTL8169, 8168, 8111 and relatives): one receive and one transmit descriptor ring.
+/// The RTL8139C+ shares this ring format and nearly all registers, and is what QEMU can emulate, so the same code
+/// drives it; three places below tell them apart. The gigabit parts have not been run.
+namespace kernel
+
+/// vendor | device << 16
+const RTL_IDS: [u64; 9] = [0x8139_10ec, 0x8169_10ec, 0x8168_10ec, 0x8161_10ec, 0x8162_10ec, 0x8167_10ec, 0x8136_10ec, 0x4300_1186, 0x0116_16ec]
+fn is_rtl(id: u64) -> bool {
+    for i in RTL_IDS { if i == id { return true } }
+    false
+}
+const NRTL: u64 = 32
+
+/// Both rings share the frame `ring`: receive at +0, transmit at +1024.
+@derive(Copy) @repr(C) struct Rtl { at: u64, old: u64, ring: u64, rx: u64, tx: u64, rbuf: [u64; 16], tbuf: [u64; 16] }
+fn no_rtl() -> Rtl { Rtl { at: 0, old: 0, ring: 0, rx: 0, tx: 0, rbuf: [0; 16], tbuf: [0; 16] } }
+
+const OWNED: u64 = 1 << 31
+fn last(i: u64) -> u64 { if i == NRTL - 1 { 1 << 30 } else { 0 } }
+
+fn rtl_open(mut k: Kernel, mut ram: [u8], d: Pci) needs { Hw } fails { Errno } {
+    pci_enable(mut k, mut ram, d)?
+    let b: u64 = 0
+    while b < 5 && bar(d, b) == 0 { b = b + 1 }
+    let at = mmio_map(mut k, mut ram, bar(d, b), 256, 0)?
+    let r = no_rtl()
+    r.at = at
+    r.old = if d.id >> 16 == 0x8139 { 1 } else { 0 }
+    Hw.mmio_w(at + 0x3c, 2, 0)
+    Hw.mmio_w(at + 0x37, 1, 0x10) // reset
+    let t = now(k)
+    while Hw.mmio_r(at + 0x37, 1) & 0x10 != 0 { if late(k, t, 100 * MS) { fail Errno { e: EIO } } }
+    r.ring = frame(mut k.f, mut ram)?
+    for i in 0..NRTL { // two buffers per page
+        if i % 2 == 0 { r.rbuf[i / 2] = frame(mut k.f, mut ram)?; r.tbuf[i / 2] = frame(mut k.f, mut ram)? }
+        wr(mut ram, r.ring + i * 16, OWNED | last(i) | 2047, 8)
+        wr(mut ram, r.ring + i * 16 + 8, r.rbuf[i / 2] + i % 2 * 2048, 8)
+        wr(mut ram, r.ring + 1024 + i * 16 + 8, r.tbuf[i / 2] + i % 2 * 2048, 8)
+    }
+    Hw.sync(mut ram)
+    k.net.mac = Hw.mmio_r(at, 4) | Hw.mmio_r(at + 4, 2) << 32
+    Hw.mmio_w(at + 0x50, 1, 0xc0) // unlock the configuration registers
+    Hw.mmio_w(at + 0xe0, 2, if r.old != 0 { 3 } else { Hw.mmio_r(at + 0xe0, 2) & 0xffdf | 8 }) // C+ mode
+    if r.old == 0 {
+        Hw.mmio_w(at + 0xda, 2, 2048) // largest frame to accept
+        Hw.mmio_w(at + 0xec, 1, 0x3b)
+        if Hw.mmio_r(at + 0x40, 4) & 0x7c00_0000 >= 0x4c00_0000 { // 8168G and later hold back reception after a reset
+            Hw.mmio_w(at + 0xd3, 1, Hw.mmio_r(at + 0xd3, 1) & 0x7f)
+            Hw.mmio_w(at + 0xf0, 4, Hw.mmio_r(at + 0xf0, 4) & 0xfff7_ffff)
+        }
+    }
+    w64(at + 0xe4, r.ring)
+    w64(at + 0x20, r.ring + 1024)
+    Hw.mmio_w(at + 0x37, 1, 0x0c) // receiver and transmitter on
+    Hw.mmio_w(at + 0x40, 4, 0x0300_0700) // normal gap, unlimited DMA bursts
+    Hw.mmio_w(at + 0x44, 4, 0xe70e) // our address, multicast, broadcast; no threshold
+    w64(at + 8, 0)
+    Hw.mmio_w(at + 0x50, 1, 0)
+    Hw.mmio_w(at + 0x3e, 2, 0xffff)
+    Hw.mmio_w(at + 0x3c, 2, 0x3f)
+    k.rtl = r
+    k.net.kind = 2
+    puts(b"net: realtek ")
+    num(d.id >> 16, 16)
+    puts(if rtl_link(k) != 0 { b", link up\n" } else { b", no link\n" })
+}
+
+fn rtl_link(k: Kernel) -> u64 needs { Hw } {
+    if k.rtl.old != 0 { return Hw.mmio_r(k.rtl.at + 0x58, 1) >> 2 & 1 ^ 1 }
+    Hw.mmio_r(k.rtl.at + 0x6c, 1) >> 1 & 1
+}
+
+fn rtl_buf(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } {
+    Hw.sync(mut ram)
+    let d = k.rtl.ring + 1024 + k.rtl.tx * 16
+    if r32(ram, d) & OWNED != 0 { 0 } else { r64(ram, d + 8) }
+}
+
+fn rtl_send(mut k: Kernel, mut ram: [u8], n: u64) needs { Hw } {
+    let i = k.rtl.tx
+    Hw.sync(mut ram)
+    wr(mut ram, k.rtl.ring + 1024 + i * 16, OWNED | last(i) | 3 << 28 | n, 8) // first and last segment
+    Hw.sync(mut ram)
+    k.rtl.tx = (i + 1) % NRTL
+    Hw.mmio_w(k.rtl.at + (if k.rtl.old != 0 { 0xd9 } else { 0x38 }), 1, 0x40)
+}
+
+fn rtl_poll(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    let st = Hw.mmio_r(k.rtl.at + 0x3e, 2)
+    if st != 0 { Hw.mmio_w(k.rtl.at + 0x3e, 2, st) }
+    for _ in 0..NRTL {
+        Hw.sync(mut ram)
+        let i = k.rtl.rx
+        let d = k.rtl.ring + i * 16
+        let v = r32(ram, d)
+        if v & OWNED != 0 { break }
+        // a whole frame without errors; the length includes the 4-byte CRC
+        let n = v & (if k.rtl.old != 0 { 0x1fff } else { 0x3fff })
+        let bad = v & (if k.rtl.old != 0 { 1 << 20 } else { 1 << 21 }) != 0
+        if v >> 28 & 3 == 3 && !bad && n > 4 && n <= 2048 { net_rx(mut k, mut ram, r64(ram, d + 8), n - 4) }
+        wr(mut ram, d, OWNED | last(i) | 2047, 8)
+        k.rtl.rx = (i + 1) % NRTL
+    }
+}
