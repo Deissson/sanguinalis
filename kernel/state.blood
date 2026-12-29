@@ -116,6 +116,7 @@ fn me(k: Kernel) -> u64 { k.procs[k.cur].lead }
     hda: Hda
     scr: Screen
     drm: Drm
+    gpu: Gpu
     idle: u64    // ns spent waiting for interrupts
 }
 const PATH: u64 = 3072

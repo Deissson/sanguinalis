@@ -33,3 +33,10 @@ struct drm_event_vblank { uint32_t type, length; uint64_t user; uint32_t sec, us
 #define DRM_CREATE_DUMB DRM_IO(0xb2, struct drm_mode_create_dumb)
 #define DRM_MAP_DUMB DRM_IO(0xb3, struct drm_mode_map_dumb)
 enum { DRM_PAGE_FLIP_EVENT = 1, DRM_CLOEXEC = 0x80000, DRM_RDWR = 2 };
+
+/* This kernel's own calls: the state of an AMD card (see kernel/gpu.blood). */
+struct drm_gpu { uint64_t id, vram_mib, step, err, commands, refused, fences, irqs, vram_at; uint32_t version[9]; };
+struct drm_gpu_files { uint32_t pieces, bytes; };
+#define DRM_GPU_STATE DRM_IO(0x40, struct drm_gpu)
+#define DRM_GPU_CHECK DRM_IO(0x41, struct drm_gpu_files)
+#define DRM_GPU_START DRM_IO(0x42, uint64_t)

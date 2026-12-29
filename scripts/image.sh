@@ -4,8 +4,8 @@ set -eu
 . "$(dirname "$0")/env.sh"
 U=$R/build/user; B=$T/freebsd/bin; F=compat/freebsd
 mkdir -p "$K"
-set -- tmp= etc/motd="$R/rootfs/etc/motd" etc/rc="$R/rootfs/etc/rc" bin/sh="$U/sh" bin/desktop="$U/desktop" bin/abi="$U/abi" bin/stress="$U/stress" bin/kms="$U/kms" \
-	etc/rc.desktop="$R/rootfs/etc/rc.desktop" etc/rc.audio="$R/rootfs/etc/rc.audio" etc/rc.net="$R/rootfs/etc/rc.net" etc/rc.disk1="$R/rootfs/etc/rc.disk1" etc/rc.disk2="$R/rootfs/etc/rc.disk2"
+set -- tmp= etc/motd="$R/rootfs/etc/motd" etc/rc="$R/rootfs/etc/rc" bin/sh="$U/sh" bin/desktop="$U/desktop" bin/abi="$U/abi" bin/stress="$U/stress" bin/kms="$U/kms" bin/gpu="$U/gpu" \
+	etc/rc.desktop="$R/rootfs/etc/rc.desktop" etc/rc.audio="$R/rootfs/etc/rc.audio" etc/rc.net="$R/rootfs/etc/rc.net" etc/rc.gpu="$R/rootfs/etc/rc.gpu" etc/rc.disk1="$R/rootfs/etc/rc.disk1" etc/rc.disk2="$R/rootfs/etc/rc.disk2"
 for t in echo cat ls pwd uname wc kill mkdir rm mv cp sync sleep true false cmp events tone rec poweroff reboot; do set -- "$@" "bin/$t=$U/box"; done
 for t in ifconfig dhcp ping host fetch httpd; do set -- "$@" "bin/$t=$U/net"; done
 if [ "${SANGUINALIS_COMPAT_FREEBSD:-0}" = 1 ]; then

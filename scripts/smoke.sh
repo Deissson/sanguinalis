@@ -49,7 +49,7 @@ case_ freebsd dyn-env 0 'init: status 0' $F/usr/bin/env
 case_ freebsd dyn-ls 0 ' bin$~ dev$~ etc$~ tmp$~init: status 0' $F/bin/ls -la /
 case_ freebsd dyn-sh 5 '^/etc$~^dyn 42$~^PWD=/etc$~init: status 1280' $F/bin/sh /etc/rc.dyn
 case_ freebsd dyn 0 '^dyn: 29 checks, 0 failed$~init: status 0' $F/static/dyn
-case_ freebsd threads 0 '^thr: 444 checks, 0 failed$~init: status 0' $F/static/thr
+case_ freebsd threads 0 '^thr: 446 checks, 0 failed$~init: status 0' $F/static/thr
 case_ freebsd native 5 "$NRC" /bin/sh /etc/rc
 case_ freebsd sh 5 "$FRC" $F/static/sh /etc/rc.freebsd
 CPU=max case_ freebsd sh-cpumax 5 "$FRC" $F/static/sh /etc/rc.freebsd

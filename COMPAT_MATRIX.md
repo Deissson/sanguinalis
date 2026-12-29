@@ -115,6 +115,8 @@ ENOSYS seen while running the programs below (none stopped them): 592 exterrctl,
 | `/dev/dri/card0`, `renderD128`: `VERSION`, `GET_CAP`, `GEM_CLOSE`, PRIME import and export, `CREATE_DUMB`, `MAP_DUMB`, `DESTROY_DUMB`, `GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC`, `SETCRTC`, `ADDFB`, `ADDFB2` (XR24, AR24, linear), `RMFB`, `PAGE_FLIP` with events, `DIRTYFB`, master | Implemented |
 | DRM: `GET_UNIQUE`, `GETPLANERESOURCES`, `OBJ_GETPROPERTIES`, `AUTH_MAGIC` | Stub: empty lists, everyone is trusted |
 | DRM: atomic mode setting, planes, cursors, gamma, `WAIT_VBLANK`, sync objects | refused (EINVAL, cursors ENXIO) |
+| DRM, own numbers: `GPU_STATE`, `GPU_CHECK`, `GPU_START` | Implemented; `GPU_START` has only run against a software model of the card |
+| amdgpu ioctls (`DRM_AMDGPU_*`) | Not implemented (EINVAL): no OpenGL or Vulkan on the GPU |
 | `/dev/input0`: 8-byte events from USB HID and virtio-input | Implemented |
 | `/dev/console`, `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` (not cryptographic) | Implemented |
 | links, permissions, owners, setting times | ENOSYS or ignored |
@@ -131,6 +133,6 @@ One CPU, 250 Hz preemption. RAM up to 512 GiB (tested to 16 GiB). 32 processes, 
 | `/usr/bin/env`, `/bin/ls`, `/bin/sh`, `/bin/pwd`, `/bin/cat` (dynamic) | **untouched** 15.0 release binaries with the release's `ld-elf.so.1` and libraries | pass |
 | `echo`, `ls`, `cat`, `pwd`, `uname`, `sh` (static) | unmodified 15.0 sources linked with the official 15.0 `libc.a`; `sh` without line editing | pass: pipes, redirection, traps, subshells, background jobs |
 | `abi`, `dyn` | `tests/abi.c` (92 checks), `tests/dyn.c` (29 checks, dynamic) | 0 failed |
-| `thr` | `tests/thr.c`, pthreads on the release's `libthr` (444 checks) | 0 failed |
+| `thr` | `tests/thr.c`, pthreads on the release's `libthr` (446 checks) | 0 failed |
 | `gl` with Mesa 25.2.8 and libdrm 2.4.125 | unmodified sources, cross-built by `scripts/mesa.sh`; `tests/gl.c` | pass: EGL on GBM, OpenGL ES 3.1 with softpipe |
 | `sh`, `echo`, `cat`, … (native) | `user/bin`, built by `x86_64-unknown-sanguinalis-cc` | pass, in both kernels |

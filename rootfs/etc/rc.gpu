@@ -1,0 +1,5 @@
+# The AMD driver in a machine that has no such card (scripts/drm_test.py)
+gpu check
+gpu
+gpu start
+echo done

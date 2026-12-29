@@ -1,0 +1,442 @@
+/// AMD GPUs with RDNA2 graphics, first of all Navi 22 (RX 6700). At boot the card is only read: its IP discovery table
+/// says which blocks it has and where their registers are. `gpu start` then does what a driver must do before any
+/// engine runs: page tables for both memory hubs, firmware through the security processor (PSP), the interrupt
+/// ring, and the SDMA copy engine with fences, proven by a copy there and back. The register sequences follow the
+/// documentation AMD publishes as the Linux amdgpu driver. There is no graphics ring and no display engine here.
+namespace kernel
+
+/// `base[ip * 3 + segment]` in 32-bit words and `ver[ip]` = major << 16 | minor << 8 | revision, for the blocks in IPS.
+@derive(Copy) @repr(C) struct Gpu {
+    slot: u64  // PCI function + 1, 0 without a card
+    at: u64    // registers (BAR 5) and `mem`, the ARENA part of VRAM (BAR 0), in the MMIO window
+    mem: u64
+    mib: u64   // VRAM
+    step: u64  // how far `gpu start` came: see STEPS in user/bin/gpu.c
+    err: u64   // errno that stopped it, 0 while all is well
+    mc: u64    // where the GPU's own address space has VRAM, and system memory (through the GART)
+    gart: u64
+    cmds: u64  // PSP commands sent, of which `bad` were refused
+    bad: u64
+    wptr: u64  // SDMA ring, in words since the start
+    seq: u64   // last fence asked for
+    ih: u64    // interrupt ring: its frame, read offset and entries taken
+    rptr: u64
+    irqs: u64
+    buf: u64   // a frame both sides can see
+    base: [u64; 27]
+    ver: [u64; 9]
+}
+fn no_gpu() -> Gpu { Gpu { slot: 0, at: 0, mem: 0, mib: 0, step: 0, err: 0, mc: 0, gart: 0, cmds: 0, bad: 0, wptr: 0, seq: 0, ih: 0, rptr: 0, irqs: 0, buf: 0, base: [0; 27], ver: [0; 9] } }
+
+const GC: u64 = 0
+const PSP: u64 = 1
+const MMHUB: u64 = 3
+const IH: u64 = 4
+const NBIO: u64 = 5
+const HDP: u64 = 6
+/// Hardware ids of graphics, PSP, SMU, memory hub, interrupt handler, bus interface, host data path, SDMA, display.
+const IPS: [u64; 9] = [11, 255, 1, 34, 40, 108, 41, 42, 271]
+
+const REGS: u64 = 0x10_0000  // bytes of BAR 5
+const ARENA: u64 = 64 << 20  // our VRAM: behind the picture firmware set up, inside the smallest aperture (256 MiB)
+const TMR: u64 = 128 << 20   // the PSP's private memory; it wants natural alignment
+const FW: u64 = 0            // offsets in ARENA: 1 MiB hand-over buffer for firmware
+const PRING: u64 = 0x10_0000 // PSP ring, fence and command buffer
+const PFENCE: u64 = 0x10_1000
+const PCMD: u64 = 0x10_2000
+const SRING: u64 = 0x10_3000 // SDMA ring, 1024 words
+const VBUF: u64 = 0x10_4000
+const DUMMY: u64 = 0x10_5000
+const PTAB: u64 = 0x10_8000  // GART: 4096 entries, 16 MiB
+const ARENA_SIZE: u64 = 0x11_0000
+
+fn is_gpu(d: Pci) -> bool { d.id & 0xffff == 0x1002 && d.class >> 16 == 3 }
+fn navi22(id: u64) -> bool { let d = id >> 16; d == 0x73c0 || d == 0x73c1 || d == 0x73c3 || d >= 0x73da && d <= 0x73df }
+
+fn gr(k: Kernel, r: u64) -> u64 needs { Hw } { if r * 4 < REGS { Hw.mmio_r(k.gpu.at + r * 4, 4) } else { 0 } }
+fn gw(k: Kernel, r: u64, v: u64) needs { Hw } { if r * 4 < REGS { Hw.mmio_w(k.gpu.at + r * 4, 4, v & U32) } }
+fn seg(k: Kernel, ip: u64, s: u64) -> u64 { k.gpu.base[ip * 3 + s] }
+/// VRAM through the index registers: works everywhere, slowly.
+fn vram(k: Kernel, at: u64) -> u64 needs { Hw } {
+    gw(k, 0, at & 0x7fff_fffc | 0x8000_0000)
+    gw(k, 6, at >> 31)
+    gr(k, 1)
+}
+/// `n` bytes (1, 2 or 4) at any offset.
+fn vram_n(k: Kernel, at: u64, n: u64) -> u64 needs { Hw } {
+    let w = vram(k, at) | vram(k, at + 4) << 32
+    w >> (at & 3) * 8 & (1 << n * 8) - 1
+}
+fn vsum(k: Kernel, at: u64, n: u64) -> u64 needs { Hw } {
+    let s: u64 = 0
+    for i in 0..n { s = s + vram_n(k, at + i, 1) }
+    s & 0xffff
+}
+
+/// Look at the card without changing anything but the index registers.
+fn gpu_open(mut k: Kernel, mut ram: [u8], i: u64) needs { Hw } fails { Errno } {
+    let d = k.pci[i]
+    if cfg_r(d, 4, 2) & 2 == 0 || bar(d, 5) == 0 { fail Errno { e: ENODEV } } // firmware left it switched off
+    k.gpu.at = mmio_map(mut k, mut ram, bar(d, 5), REGS, 0)?
+    let mib = gr(k, 0xde3)
+    if mib == 0 || mib == U32 { fail Errno { e: ENODEV } }
+    let t = (mib << 20) - 0x10000 // the discovery binary
+    let size = vram_n(k, t + 10, 2)
+    if vram(k, t) != 0x2821_1407 || size < 80 || size > 10240 || vsum(k, t + 10, size - 10) != vram_n(k, t + 8, 2) { fail Errno { e: ENOEXEC } }
+    let h = t + vram_n(k, t + 12, 2)
+    if h - t > size - 80 || vram_n(k, h, 4) != 0x5344_5049 { fail Errno { e: ENOEXEC } }
+    let old = vram_n(k, h + 4, 2) // up to version 3 every base address has 32 bits
+    if old > 3 { fail Errno { e: ENOTSUP } }
+    for die in 0..std.num.min(vram_n(k, h + 12, 2), 16) {
+        let at = t + vram_n(k, h + 16 + die * 4, 2)
+        let n = vram_n(k, at + 2, 2)
+        at = at + 4
+        for _ in 0..n {
+            if at > t + size { fail Errno { e: ENOEXEC } }
+            let id = vram_n(k, at, 4)
+            let nb = id >> 24
+            let v = vram_n(k, at + 4, 4)
+            for j in 0..IPS.len() {
+                if IPS[j] != id & 0xffff || id >> 16 & 255 != 0 { continue }
+                k.gpu.ver[j] = v << 16 & 0xff_0000 | v & 0xff00 | v >> 16 & 255
+                for b in 0..std.num.min(nb, 3) { k.gpu.base[j * 3 + b] = vram_n(k, at + 8 + b * 4, 4) }
+            }
+            at = at + 8 + nb * 4
+        }
+    }
+    k.gpu.mib = mib
+    k.gpu.slot = i + 1
+    puts(b"gpu 1002:")
+    num(d.id >> 16, 16)
+    if navi22(d.id) { puts(b" navi22") }
+    puts(b", ")
+    num(mib, 10)
+    puts(b" MiB, gc ")
+    num(k.gpu.ver[GC] >> 16, 10)
+    putc(46)
+    num(k.gpu.ver[GC] >> 8 & 255, 10)
+    putc(46)
+    num(k.gpu.ver[GC] & 255, 10)
+    puts(b"\n")
+}
+
+/// Wait until register `r` & `mask` == `want`.
+fn gpu_wait(k: Kernel, r: u64, mask: u64, want: u64, ms: u64) needs { Hw } fails { Errno } {
+    if r * 4 >= REGS { fail Errno { e: ENODEV } }
+    wait_reg(k, k.gpu.at + r * 4, mask, want, ms)?
+}
+/// Push the CPU's writes to VRAM out of the host data path, or drop what it read ahead.
+fn hdp_flush(k: Kernel) needs { Hw } { gw(k, 0x7f000 / 4, 0) }
+fn hdp_drop(k: Kernel) needs { Hw } { gw(k, seg(k, HDP, 0) + 0xd1, 1) }
+
+/// Firmware files, in the order of BLOBS' first column.
+const FILES: [[u8; 4]; 8] = [[115, 111, 115, 0], [115, 109, 99, 0], [115, 100, 109, 97], [99, 101, 0, 0], [112, 102, 112, 0], [109, 101, 0, 0], [109, 101, 99, 0], [114, 108, 99, 0]]
+/// Pieces in loading order: file, PSP type, word of the header with the size (0: the whole payload), word with the offset.
+/// Types from 100 are the PSP's own parts, handed to its boot loader. An RLC piece of size 0 does not exist.
+const BLOBS: [[u8; 4]; 27] = [
+    [0, 100, 16, 15], [0, 101, 19, 18], [0, 102, 9, 0], [0, 103, 10, 9], // key database, SPL table, system driver, secure OS
+    [0, 104, 13, 12], [1, 18, 0, 0], [0, 105, 0, 0], // table of contents, SMU, then TMR set-up
+    [2, 9, 0, 0], [3, 3, 0, 0], [4, 2, 0, 0], [5, 1, 0, 0], [6, 4, 0, 0], [6, 4, 0, 0],
+    [7, 27, 51, 52], [7, 28, 53, 54], [7, 29, 55, 56], [7, 65, 57, 58], [7, 66, 59, 60],
+    [7, 22, 29, 30], [7, 20, 33, 34], [7, 21, 37, 38], [7, 26, 39, 40], [7, 48, 41, 42],
+    [7, 25, 45, 46], [7, 7, 49, 50], [7, 8, 0, 0], [7, 106, 0, 0], // last the RLC itself, and the order to load everything
+]
+
+fn fw_word(mut k: Kernel, mut ram: [u8], n: u64, w: u64) -> u64 needs { Hw } fails { Errno } { let p = page_of(mut k, mut ram, n, w * 4, false)?; r32(ram, p + w * 4 % PAGE) }
+
+/// Find piece `b`: (node, offset, bytes). Every offset and size is checked against the file.
+fn fw_find(mut k: Kernel, mut ram: [u8], b: [u8; 4]) -> (u64, u64, u64) needs { Hw } fails { Errno } {
+    let p = k.scratch + PATH
+    let n: u64 = 0
+    for c in b"/data/firmware/amdgpu/navy_flounder_" { ram[p + n] = c; n = n + 1 }
+    for c in FILES[b[0].to_u64()] { if c != 0 { ram[p + n] = c; n = n + 1 } }
+    for c in b".bin" { ram[p + n] = c; n = n + 1 }
+    let f = found(lookup(mut k, mut ram, 0, p, n)?)?
+    let size = k.nodes[f].size
+    let head = if size < 256 || k.nodes[f].kind != REG { 0 } else { fw_word(mut k, mut ram, f, 1)? }
+    let want: u64 = match b[0] { 0 => 116, 1 | 3 | 4 | 5 | 6 => 44, 2 => 48, _ => 244 }
+    if head < want || fw_word(mut k, mut ram, f, 0)? != size { fail Errno { e: ENOEXEC } }
+    let at = fw_word(mut k, mut ram, f, 6)?
+    let len = fw_word(mut k, mut ram, f, if b[2] == 0 { 5 } else { b[2].to_u64() })?
+    if b[0] == 0 { // offsets of the PSP's parts count from the payload; its system driver ends where the secure OS starts
+        if b[3] != 0 { let o = fw_word(mut k, mut ram, f, b[3].to_u64())?; at = at + o }
+    } else if b[2] != 0 { at = fw_word(mut k, mut ram, f, b[3].to_u64())? }
+    if b[0] == 6 { let jt = fw_word(mut k, mut ram, f, 10)?; len = len.saturating_sub(jt * 4) } // the jump table goes along with the RLC
+    if len == 0 && b[2] != 0 { return (f, 0, 0) } // its offset is 0 as well
+    if len == 0 || at & 3 != 0 || at < head || len > 1 << 20 || at + len > size { fail Errno { e: ENOEXEC } }
+    (f, at, len)
+}
+
+/// Check every firmware file; returns the pieces and their total size, which `gpu check` prints.
+fn gpu_check(mut k: Kernel, mut ram: [u8]) -> (u64, u64) needs { Hw } fails { Errno } {
+    let n: u64 = 0
+    let sum: u64 = 0
+    for i in 0..BLOBS.len() {
+        if BLOBS[i][1] >= 105 { continue }
+        let (_, _, len) = fw_find(mut k, mut ram, BLOBS[i])?
+        if len != 0 { n = n + 1; sum = sum + len }
+    }
+    (n, sum)
+}
+
+/// Copy a piece of firmware into the hand-over buffer.
+fn fw_put(mut k: Kernel, mut ram: [u8], f: u64, at: u64, len: u64) needs { Hw } fails { Errno } {
+    let i: u64 = 0
+    while i < len {
+        let p = page_of(mut k, mut ram, f, at + i, false)? + (at + i) % PAGE
+        let m = std.num.min(PAGE - p % PAGE, len - i)
+        for j in 0..(m + 3) / 4 { Hw.mmio_w(k.gpu.mem + FW + i + j * 4, 4, r32(ram, p + j * 4)) }
+        i = i + m
+    }
+    hdp_flush(k)
+}
+
+/// One command to the secure OS through its ring; returns the answer's TMR size word.
+fn psp_cmd(mut k: Kernel, id: u64, w: [u64; 7]) -> u64 needs { Hw } fails { Errno } {
+    let m = k.gpu.mem
+    let r = seg(k, PSP, 0)
+    for i in 0..256u64 { Hw.mmio_w(m + PCMD + i * 4, 4, 0) }
+    Hw.mmio_w(m + PCMD + 8, 4, id)
+    for i in 0..7u64 { Hw.mmio_w(m + PCMD + 28 + i * 4, 4, w[i]) }
+    k.gpu.cmds = k.gpu.cmds + 1
+    let at = gr(k, r + 0x83) % 1024 // write pointer, in words; a frame has 16
+    let g = k.gpu.mc + ARENA
+    let f: [u64; 6] = [(g + PCMD) & U32, g + PCMD >> 32, 0, (g + PFENCE) & U32, g + PFENCE >> 32, k.gpu.cmds]
+    for i in 0..16u64 { Hw.mmio_w(m + PRING + (at & 0x3f0) * 4 + i * 4, 4, if i < 6 { f[i] } else { 0 }) }
+    hdp_flush(k)
+    gw(k, r + 0x83, (at + 16) % 1024)
+    let t = now(k)
+    while true {
+        hdp_drop(k)
+        if Hw.mmio_r(m + PFENCE, 4) == k.gpu.cmds { break }
+        if late(k, t, 2000 * MS) { fail Errno { e: EIO } }
+    }
+    if Hw.mmio_r(m + PCMD + 864, 4) & 0x7fff_ffff != 0 { k.gpu.bad = k.gpu.bad + 1; fail Errno { e: EACCES } }
+    Hw.mmio_r(m + PCMD + 880, 4)
+}
+
+/// Both memory hubs: VRAM directly, everything in the GART window through one flat table, faults to a dummy page.
+fn gpu_hub(k: Kernel, v: u64, m: u64, l5: u64) needs { Hw } {
+    let top = k.gpu.mc + (k.gpu.mib << 20) - 1
+    let off = gr(k, m) << 24 // VRAM's address as the page tables have to give it
+    let tab = off + ARENA + PTAB | 1
+    let end = k.gpu.gart + (16 << 20) - 1
+    let w: [(u64, u64); 24] = [
+        (v + 0xab, tab), (v + 0xac, tab >> 32),
+        (v + 0xcb, k.gpu.gart >> 12), (v + 0xcc, k.gpu.gart >> 44), (v + 0xeb, end >> 12), (v + 0xec, end >> 44),
+        (m + 0x19, 0), (m + 0x18, 0xff_ffff), (m + 0x17, 0), // no AGP window
+        (m + 0x1a, k.gpu.mc >> 18), (m + 0x1b, top >> 18),
+        (m + 1, off + ARENA + DUMMY >> 12), (m + 2, off + ARENA + DUMMY >> 44),
+        (v + 0xf, k.gpu.buf >> 12), (v + 0x10, k.gpu.buf >> 44),
+        (v + 0x12, U32), (v + 0x13, 15), (v + 0x14, 0), (v + 0x15, 0), (v + 0x16, 0), (v + 0x17, 0),
+        (v + 2, 0x8000_0007 & 0xffff_ffc0 | 9 | 6 << 15 | 1 << 20), (v + 0x18, 1), (v + l5, 0x3fe0),
+    ]
+    for i in 0..w.len() { gw(k, w[i].0, w[i].1) }
+    gw(k, v + 9, gr(k, v + 9) | 1 << 18)
+    gw(k, m + 0x1c, gr(k, m + 0x1c) & 0xffff_c786 | 1 | 3 << 3 | 1 << 6 | 3 << 11) // L1 TLB, uncached
+    gw(k, v, gr(k, v) & 0xfc03_f6fc | 1 | 1 << 11 | 1 << 19)
+    gw(k, v + 1, gr(k, v + 1) | 3)
+    gw(k, v + 0x40, gr(k, v + 0x40) & 0xffff_ff78 | 1)
+    gw(k, v + 8, gr(k, v + 8) | 0x1ffc)
+    for i in 0..18u64 { gw(k, v + 0x87 + i * 2, U32); gw(k, v + 0x88 + i * 2, 0x1f) }
+}
+/// Forget cached translations. The memory hub asks for its semaphore to be held meanwhile.
+fn gpu_tlb(k: Kernel, v: u64, sem: bool) needs { Hw } fails { Errno } {
+    if sem { gpu_wait(k, v + 0x51 + 17, 1, 1, 100)? }
+    gw(k, v + 0x63 + 17, 0xf8_0001)
+    gpu_wait(k, v + 0x75 + 17, 1, 1, 100)?
+    if sem { gw(k, v + 0x51 + 17, 0) }
+}
+
+/// Bring the card up as far as this driver goes. A failure leaves `step` and `err` for `gpu` to show; the card then
+/// needs a reset, so there is no second try before the next boot.
+fn gpu_start(mut k: Kernel, mut ram: [u8]) needs { Hw } fails { Errno } {
+    if k.gpu.slot == 0 { fail Errno { e: ENODEV } }
+    if k.gpu.step != 0 { fail Errno { e: EBUSY } }
+    // exactly the blocks whose sequences are written down here
+    if k.gpu.ver[GC] != 0xa0302 || k.gpu.ver[PSP] != 0xb000b { fail Errno { e: ENOTSUP } }
+    let d = k.pci[k.gpu.slot - 1]
+    let b0 = bar(d, 0)
+    // the picture on the screen lives in VRAM as well
+    if b0 == 0 || k.fb.pa < b0 + TMR + (32 << 20) && k.fb.pa + k.fb.pitch * k.fb.h > b0 + ARENA { fail Errno { e: EBUSY } }
+    let _ = gpu_check(mut k, mut ram)?
+    k.gpu.step = 1
+    try { gpu_up(mut k, mut ram, d, b0)? } catch { Errno { e } => { k.gpu.err = e; fail Errno { e } } }
+}
+
+fn gpu_up(mut k: Kernel, mut ram: [u8], d: Pci, b0: u64) needs { Hw } fails { Errno } {
+    pci_enable(mut k, mut ram, d)?
+    k.gpu.mem = mmio_map(mut k, mut ram, b0 + ARENA, ARENA_SIZE, 0)?
+    k.gpu.buf = frame(mut k.f, mut ram)?
+    k.gpu.ih = frame(mut k.f, mut ram)?
+    let gc = seg(k, GC, 0)
+    let mm = seg(k, MMHUB, 0)
+    k.gpu.mc = (gr(k, gc + 0x16fc) & 0xff_ffff) << 24
+    k.gpu.gart = if k.gpu.mc >= 1 << 32 { 0 } else { 1 << 40 }
+    gw(k, seg(k, NBIO, 2) + 0x12d, 0x7f000) // where hdp_flush writes
+
+    k.gpu.step = 2 // memory
+    for i in 0..0x1000u64 { Hw.mmio_w(k.gpu.mem + PTAB + i * 8, 4, 0); Hw.mmio_w(k.gpu.mem + PTAB + i * 8 + 4, 4, 0) }
+    let sys: [u64; 2] = [k.gpu.buf, k.gpu.ih]
+    for i in 0..2u64 { w64(k.gpu.mem + PTAB + i * 8, sys[i] | 0x77 | 3 << 48) } // valid, system, snooped, all rights, uncached
+    let misc = seg(k, HDP, 0) + 0xd3
+    gw(k, misc, gr(k, misc) | 1)
+    gpu_hub(k, gc + 0x15bc, gc + 0x16e7, 0x20)
+    gpu_hub(k, mm + 0x680, mm + 0x857, 0x21)
+    hdp_flush(k)
+    gpu_tlb(k, mm + 0x680, true)?
+    gpu_tlb(k, gc + 0x15bc, false)?
+
+    k.gpu.step = 3 // firmware
+    let r = seg(k, PSP, 0)
+    let g = k.gpu.mc + ARENA
+    let tmr: u64 = 0x40_0000
+    for i in 0..BLOBS.len() {
+        let b = BLOBS[i]
+        let kind = b[1].to_u64()
+        if kind == 104 { // the secure OS is up: open its ring
+            k.gpu.step = 4
+            gpu_wait(k, r + 0x80, 0x8000_0000, 0x8000_0000, 2000)?
+            gw(k, r + 0x85, (g + PRING) & U32)
+            gw(k, r + 0x86, g + PRING >> 32)
+            gw(k, r + 0x87, PAGE)
+            gw(k, r + 0x80, 2 << 16) // kernel ring
+            delay(k, 20 * MS)
+            gpu_wait(k, r + 0x80, 0x8000_ffff, 0x8000_0000, 2000)?
+        }
+        if kind == 105 {
+            tmr = (tmr + 0xfffff) & 0xfff0_0000
+            if tmr > 32 << 20 { fail Errno { e: ENOMEM } }
+            let pa = (gr(k, gc + 0x16e7) << 24) + TMR
+            let _ = psp_cmd(mut k, 5, [(g + TMR - ARENA) & U32, g + TMR - ARENA >> 32, tmr, 2, pa & U32, pa >> 32, 0])?
+            continue
+        }
+        if kind == 106 { let _ = psp_cmd(mut k, 0x21, [0; 7])?; continue }
+        let boot = kind >= 100 && kind < 104
+        if boot && gr(k, r + 0x91) != 0 { continue } // a secure OS that already runs keeps its own parts
+        let (f, at, len) = fw_find(mut k, mut ram, b)?
+        if len == 0 { continue }
+        if boot { gpu_wait(k, r + 0x63, 0x8000_0000, 0x8000_0000, 2000)? }
+        fw_put(mut k, mut ram, f, at, len)?
+        if boot {
+            let cmd: u64 = match kind { 100 => 0x80000, 101 => 0x1000_0000, 102 => 0x10000, _ => 0x20000 }
+            gw(k, r + 0x64, g + FW >> 20)
+            gw(k, r + 0x63, cmd)
+            if kind < 103 { gpu_wait(k, r + 0x63, 0x8000_0000, 0x8000_0000, 2000)?; continue }
+            delay(k, 20 * MS)
+            let t = now(k)
+            while gr(k, r + 0x91) == 0 { if late(k, t, 2000 * MS) { fail Errno { e: EIO } } }
+        } else if kind == 104 { tmr = psp_cmd(mut k, 0x20, [(g + FW) & U32, g + FW >> 32, len, 0, 0, 0, 0])? }
+        else {
+            // like AMD's driver, carry on when the PSP refuses a piece: what depends on it fails later, and `bad` tells
+            try { let _ = psp_cmd(mut k, 6, [(g + FW) & U32, g + FW >> 32, len, kind, 0, 0, 0])? }
+            catch { Errno { e } => { if e != EACCES { fail Errno { e } } } }
+        }
+    }
+    k.gpu.step = 5 // the RLC now distributes the graphics firmware
+    gpu_wait(k, seg(k, GC, 1) + 0x4e8d, 0x8000_0000, 0x8000_0000, 2000)?
+    gpu_wait(k, gc + 0xf40, U32, 0, 2000)?
+
+    k.gpu.step = 6 // interrupts: one ring of 1024 words, page 1 of the GART
+    let ih = seg(k, IH, 0) + 0x80
+    let nb = seg(k, NBIO, 2)
+    gw(k, nb + 0xf2, k.gpu.buf >> 8)
+    gw(k, nb + 0xf1, gr(k, nb + 0xf1) & 0xffff_fff6)
+    gw(k, ih, gr(k, ih) & 0xfffd_fffe)
+    gw(k, ih + 1, k.gpu.gart + PAGE >> 8)
+    gw(k, ih + 2, k.gpu.gart >> 40 & 255)
+    let c = gr(k, ih) & 0x008c_fec0 | 0xc031_0000 | 10 << 1
+    gw(k, ih, c)
+    gw(k, ih + 4, 0)
+    gw(k, ih + 3, 0)
+    gw(k, ih + 7, 0) // no doorbell
+    gw(k, ih, c & 0x7fff_ffff | 0x20001)
+
+    k.gpu.step = 7 // copy engine 0
+    let rst = gc + 0xda8
+    gw(k, rst, gr(k, rst) | 1 << 23)
+    delay(k, MS)
+    gw(k, rst, gr(k, rst) & 0xff7f_ffff)
+    delay(k, MS)
+    gw(k, gc + 0x2a, gr(k, gc + 0x2a) & 0xffff_fffe)
+    gw(k, gc + 0x21, 0)
+    let rb = gr(k, gc + 0x80) & 0xffff_efc0 | 10 << 1
+    gw(k, gc + 0x80, rb)
+    for i in 0..4u64 { gw(k, gc + 0x83 + i, 0) }
+    gw(k, gc + 0x87, gr(k, gc + 0x87) & 0xffff_fff8) // the write pointer comes through its register, not memory or a doorbell
+    gw(k, gc + 0x92, gr(k, gc + 0x92) & 0xefff_ffff)
+    gw(k, gc + 0x81, g + SRING >> 8)
+    gw(k, gc + 0x82, g + SRING >> 40)
+    gw(k, gc + 0xb5, 1)
+    gw(k, gc + 0x85, 0)
+    gw(k, gc + 0x86, 0)
+    gw(k, gc + 0xb5, 0)
+    gw(k, gc + 0x1c, gr(k, gc + 0x1c) | 0x40023)
+    gw(k, gc + 0x3c, gr(k, gc + 0x3c) & 0xffff_f1c1 | 9 << 1 | 3 << 9)
+    gw(k, gc + 0x48, gr(k, gc + 0x48) & 0xff_0fff | 0x100_e000)
+    gw(k, gc + 0x80, rb | 1)
+    gw(k, gc + 0x8a, gr(k, gc + 0x8a) | 1)
+    gpu_test(mut k, mut ram)?
+    k.gpu.step = 8
+}
+
+/// Queue the words of one packet; `gpu_kick` hands them over.
+fn sdma(mut k: Kernel, w: [u64]) needs { Hw } {
+    for i in 0..w.len() { Hw.mmio_w(k.gpu.mem + SRING + (k.gpu.wptr + i) % 1024 * 4, 4, w[i] & U32) }
+    k.gpu.wptr = k.gpu.wptr + w.len()
+}
+/// Add a fence and an interrupt, start the engine and wait for it. The fence is the second word of the shared frame's end.
+fn gpu_kick(mut k: Kernel, mut ram: [u8]) needs { Hw } fails { Errno } {
+    k.gpu.seq = k.gpu.seq + 1
+    let at = k.gpu.gart + PAGE - 8
+    sdma(mut k, [5 | 3 << 16, at & U32, at >> 32, k.gpu.seq, 6, 0])
+    while k.gpu.wptr % 16 != 0 { sdma(mut k, [0]) }
+    Hw.sync(mut ram)
+    hdp_flush(k)
+    let gc = seg(k, GC, 0)
+    gw(k, gc + 0x85, k.gpu.wptr << 2 & U32)
+    gw(k, gc + 0x86, k.gpu.wptr >> 30)
+    let t = now(k)
+    while true {
+        Hw.sync(mut ram)
+        if r32(ram, k.gpu.buf + PAGE - 8) == k.gpu.seq & U32 { return }
+        if late(k, t, 2000 * MS) { fail Errno { e: EIO } }
+    }
+}
+/// Copy up to 4 MiB between GPU addresses.
+fn gpu_copy(mut k: Kernel, mut ram: [u8], from: u64, to: u64, n: u64) needs { Hw } fails { Errno } {
+    sdma(mut k, [1, n - 1, 0, from & U32, from >> 32, to & U32, to >> 32])
+    gpu_kick(mut k, mut ram)?
+}
+/// System memory to VRAM and back, compared on both ends.
+fn gpu_test(mut k: Kernel, mut ram: [u8]) needs { Hw } fails { Errno } {
+    let p = k.gpu.buf
+    let g = k.gpu.mc + ARENA
+    for i in 0..256u64 { wr(mut ram, p + i * 4, i * 0x0101_0101 ^ 0x5a00_00a5, 4); wr(mut ram, p + 1024 + i * 4, 0, 4) }
+    gpu_copy(mut k, mut ram, k.gpu.gart, g + VBUF, 1024)?
+    hdp_drop(k)
+    for i in 0..256u64 { if Hw.mmio_r(k.gpu.mem + VBUF + i * 4, 4) != r32(ram, p + i * 4) { fail Errno { e: EIO } } }
+    gpu_copy(mut k, mut ram, g + VBUF, k.gpu.gart + 1024, 1024)?
+    if !std.slice.eq(ram[p..p + 1024], ram[p + 1024..p + 2048]) { fail Errno { e: EIO } }
+}
+
+/// Take what the interrupt ring holds. Only the copy engine reports here, and its fence is what counts.
+fn gpu_poll(mut k: Kernel) needs { Hw } {
+    if k.gpu.step < 7 || k.gpu.err != 0 { return }
+    let ih = seg(k, IH, 0) + 0x80
+    let w = gr(k, ih + 4) & 0xffc
+    if w == k.gpu.rptr { return }
+    k.gpu.irqs = k.gpu.irqs + (w.wrapping_sub(k.gpu.rptr) & 0xffc) / 32
+    k.gpu.rptr = w
+    gw(k, ih + 3, w)
+}
+
+/// The driver's own ioctls on /dev/dri/card0: 0x40 state, 0x41 check the firmware files, 0x42 start. See user/include/drm.h.
+fn gpu_ctl(mut k: Kernel, mut ram: [u8], nr: u64, p: u64) needs { Hw } fails { Errno } {
+    if nr == 0x41 { let (n, s) = gpu_check(mut k, mut ram)?; wr(mut ram, p, n | s << 32, 8); return }
+    if nr == 0x42 { gpu_start(mut k, mut ram)?; return }
+    if k.gpu.slot == 0 { fail Errno { e: ENODEV } }
+    let w: [u64; 9] = [k.pci[k.gpu.slot - 1].id, k.gpu.mib, k.gpu.step, k.gpu.err, k.gpu.cmds, k.gpu.bad, k.gpu.seq, k.gpu.irqs, k.gpu.mc]
+    for i in 0..9u64 { wr(mut ram, p + i * 8, w[i], 8) }
+    for i in 0..9u64 { wr(mut ram, p + 72 + i * 4, k.gpu.ver[i], 4) }
+}

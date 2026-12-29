@@ -232,6 +232,7 @@ fn drm_ctl(mut k: Kernel, mut ram: [u8], fi: u64, op: u64, arg: u64) needs { Hw 
             wr(mut ram, p + 24, size, 8)
         }
         0xb3 => { let _ = bo_node(k, s, lo)?; wr(mut ram, p + 8, lo << 32, 8) } // MAP_DUMB: the offset names the handle
+        0x40 | 0x41 | 0x42 if CONFIG_AMDGPU_SHIM => gpu_ctl(mut k, mut ram, nr, p)?,
         _ => drm_kms(mut k, mut ram, s, nr, p)?,
     }
     if op >> 30 & 1 != 0 { ucopy(mut k.f, mut ram, k.procs[me(k)].root, arg, p, len, true)? }

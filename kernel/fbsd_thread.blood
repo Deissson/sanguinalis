@@ -11,6 +11,7 @@ const CONTESTED: u64 = 0x8000_0000
 fn fbsd_thr_new(mut k: Kernel, mut ram: [u8], va: u64) needs { Hw } fails { Errno } {
     let p: [u64; 9] = [0; 9]
     for i in 0..9u64 { p[i] = uget(mut k, mut ram, va, i * 8)? }
+    if p[0] >= UMAX || p[4] >= UMAX { fail Errno { e: EINVAL } } // iretq and wrmsr fault on such addresses
     let n = free_slot(k)?
     let c = k.cur
     k.pids = k.pids + 1

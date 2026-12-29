@@ -1,0 +1,352 @@
+namespace kernel
+
+/// A model of an RX 6700 as far as gpu.blood drives it, after AMD's published driver: discovery table, PSP boot
+/// loader and command ring, TLB flushes, the RLC's status, interrupt ring and SDMA engine 0. Addresses are translated
+/// the way the registers and page tables it was given say, so wrong programming shows up as wrong data. It says
+/// nothing about how the real card behaves where that documentation is silent.
+struct Card { regs: Vec<u64>, mem: Vec<u8>, tail: Vec<u8>, dirty: bool, t: u64, dead: u64, n: u64, bugs: u64, log: Vec<u64>, r: u64 }
+service Bench {
+    fn deal(dead: u64)
+    fn tail(at: u64, v: u64)
+    fn told() -> Vec<u64>
+    fn bugs() -> u64
+}
+const T_CFG: u64 = 0x1000
+const T_REG: u64 = 0x10_0000
+const T_MEM: u64 = 0x20_1000
+const T_FB: u64 = 0x80_0000_0000 // VRAM in the card's address space
+const T_BAR: u64 = 0x60_0000_0000
+const T_MIB: u64 = 10224
+const T_GC: u64 = 0x1260
+const T_PSP: u64 = 0x16000
+
+fn no_card() -> Card { Card { regs: [], mem: [], tail: [], dirty: false, t: 5_000_000_007, dead: 0, n: 0, bugs: 0, log: [], r: 0 } }
+/// Address of the card's memory controller -> offset in ARENA, or system memory + 1 << 63.
+fn c_at(c: Card, a: u64) -> u64 {
+    let h = T_GC + 0x15bc
+    let lo = c.regs[T_GC + 0x1701] << 18
+    let hi = c.regs[T_GC + 0x1702] << 18 | 0x3ffff
+    if a >= lo && a <= hi { return a.wrapping_sub(T_FB + ARENA) }
+    let start = c.regs[h + 0xcb] << 12 | c.regs[h + 0xcc] << 44
+    let end = (c.regs[h + 0xeb] << 12 | c.regs[h + 0xec] << 44) + 4095
+    let tab = c.regs[h + 0xab] | c.regs[h + 0xac] << 32
+    if a < start || a > end || tab & 1 == 0 || c.regs[h + 0x40] & 1 == 0 { return std.u64.MAX }
+    let e = std.bytes.load_u64_le(c.mem, (tab & ADDR) - ARENA + (a - start >> 12) * 8)
+    if e & 0x67 != 0x67 { return std.u64.MAX }
+    e & 0xffff_ffff_f000 | a & 4095 | 1 << 63 // bits 48 and up are flags
+}
+fn c_get(c: Card, ram: [u8], a: u64) -> u64 {
+    let p = c_at(c, a)
+    if p == std.u64.MAX { return 0xdead }
+    if p >> 63 != 0 { r32(ram, p & ADDR | p & 4095) } else { r32(c.mem, p) }
+}
+fn c_put(mut c: Card, mut ram: [u8], a: u64, v: u64) {
+    let p = c_at(c, a)
+    if p == std.u64.MAX { c.bugs = c.bugs + 1; return }
+    if p >> 63 != 0 { wr(mut ram, p & ADDR | p & 4095, v, 4) } else { wr(mut c.mem, p, v, 4) }
+}
+/// The copy engine and the interrupt ring.
+fn c_run(mut c: Card, mut ram: [u8]) {
+    if c.regs[T_GC + 0x80] & 1 == 0 || c.regs[T_GC + 0x2a] & 1 != 0 || c.dead == 90 { return }
+    let base = c.regs[T_GC + 0x81] << 8 | c.regs[T_GC + 0x82] << 40
+    let words = 1u64 << (c.regs[T_GC + 0x80] >> 1 & 31)
+    let w = (c.regs[T_GC + 0x85] | c.regs[T_GC + 0x86] << 32) >> 2
+    if c.r != w && c.dirty { c.bugs = c.bugs + 1 }
+    while c.r < w {
+        let p: [u64; 7] = [0; 7]
+        for i in 0..7u64 { p[i] = c_get(c, ram, base + (c.r + i) % words * 4) }
+        match p[0] & 0xffff {
+            0 => c.r = c.r + 1,
+            1 => {
+                let n = p[1] + 1
+                for i in 0..n / 4 { let v = c_get(c, ram, (p[3] | p[4] << 32) + i * 4); c_put(mut c, mut ram, (p[5] | p[6] << 32) + i * 4, v) }
+                c.r = c.r + 7
+            }
+            5 => { c_put(mut c, mut ram, p[1] | p[2] << 32, p[3]); c.r = c.r + 4 }
+            6 => {
+                let ih: u64 = 0x10a0 + 0x80
+                if c.regs[ih] & 0x20001 == 0x20001 && c.regs[T_GC + 0x1c] & 1 != 0 {
+                    let to = (c.regs[ih + 1] << 8 | c.regs[ih + 2] << 40) + c.regs[ih + 4]
+                    c_put(mut c, mut ram, to, 8 | 224 << 8)
+                    c.regs[ih + 4] = (c.regs[ih + 4] + 32) % 4096
+                }
+                c.r = c.r + 2
+            }
+            _ => { c.bugs = c.bugs + 1; return }
+        }
+    }
+}
+/// One frame of the PSP's ring.
+fn c_psp(mut c: Card, at: u64) {
+    c.n = c.n + 1
+    if c.dirty { c.bugs = c.bugs + 1 }
+    if c.dead == c.n { return }
+    let base = (c.regs[T_PSP + 0x85] | c.regs[T_PSP + 0x86] << 32) - T_FB - ARENA
+    let f = base + at * 4
+    let cmd = r64(c.mem, f) - T_FB - ARENA
+    let id = r32(c.mem, cmd + 8)
+    let size = r32(c.mem, cmd + 36)
+    c.log.push(id | (if id == 6 { r32(c.mem, cmd + 40) << 8 } else { 0 }))
+    if id == 6 && (r64(c.mem, cmd + 28) != T_FB + ARENA || r32(c.mem, FW) != 0xf00d_0000 | r32(c.mem, cmd + 40)) && c.dead != 91 { c.bugs = c.bugs + 1 }
+    if id == 0x20 { wr(mut c.mem, cmd + 880, 0x51_2345, 4) }
+    if id == 5 && (size != 0x60_0000 || r64(c.mem, cmd + 28) != T_FB + TMR) { c.bugs = c.bugs + 1 }
+    if id == 0x21 { c.regs[0xa000 + 0x4e8d] = 0x8000_0001 }
+    if c.dead == 92 && id == 6 { wr(mut c.mem, cmd + 864, 7, 4) }
+    let fence = (r32(c.mem, f + 12) | r32(c.mem, f + 16) << 32) - T_FB - ARENA
+    let v = r32(c.mem, f + 20)
+    wr(mut c.mem, fence, v, 4)
+}
+fn c_w(mut c: Card, r: u64, v: u64) {
+    c.regs[r] = v
+    if r == 0x7f000 / 4 && c.regs[0xd20 + 0x12d] == 0x7f000 { c.dirty = false }
+    if r == T_PSP + 0x63 && c.dead != 93 {
+        if c.dirty || c.regs[T_PSP + 0x64] << 20 != T_FB + ARENA { c.bugs = c.bugs + 1 }
+        c.log.push(v)
+        c.regs[r] = 0x8000_0000
+        if v == 0x20000 { c.regs[T_PSP + 0x91] = 1; c.regs[T_PSP + 0x80] = 0x8000_0000 }
+    }
+    if r == T_PSP + 0x80 && v == 0x20000 { c.regs[r] = 0x8000_0000; c.regs[T_PSP + 0x83] = 0 }
+    if r == T_PSP + 0x83 { let at = (v + 1024 - 16) % 1024; c_psp(mut c, at) }
+    for h in [T_GC + 0x15bc, 0x1a000 + 0x680] { if r == h + 0x63 + 17 && c.dead != 94 { c.regs[h + 0x75 + 17] = v & 0xffff } }
+}
+
+layer FakeCard(): Hw, Bench {
+    let m: std.sync.Shared<std.sync.Mutex<Card>> = std.sync.Shared.new_mutex<Card>(no_card());
+    fn deal(dead: u64) {
+        std.sync.Shared.with_mutex<Card, ()>(m, |mut c: Card| {
+            c.regs = Vec.filled<u64>(REGS / 4, 0)
+            c.mem = Vec.filled<u8>(ARENA_SIZE, 0xaa)
+            c.tail = Vec.filled<u8>(0x10000, 0)
+            c.dead = dead
+            c.regs[0xde3] = T_MIB
+            c.regs[T_GC + 0x16fc] = T_FB >> 24
+            c.regs[T_PSP + 0x63] = if dead == 93 { 0 } else { 0x8000_0000 }
+            c.regs[0x1a000 + 0x680 + 0x51 + 17] = 1
+            c.regs[T_GC + 0x2a] = 1
+            c.regs[0xf40 + T_GC] = 0
+            t_table(mut c.tail)
+        })
+    }
+    fn tail(at: u64, v: u64) { std.sync.Shared.with_mutex<Card, ()>(m, |mut c: Card| { c.tail[at] = v.to_u8(); seal(mut c.tail) }) }
+    fn told() -> Vec<u64> { std.sync.Shared.with_mutex<Card, Vec<u64>>(m, |mut c: Card| { std.mem.take(mut c.log) }) }
+    fn bugs() -> u64 { std.sync.Shared.with_mutex<Card, u64>(m, |mut c: Card| { c.bugs }) }
+    fn mmio_r(at: u64, n: u64) -> u64 {
+        std.sync.Shared.with_mutex<Card, u64>(m, |mut c: Card| {
+            if at >= T_MEM && at < T_MEM + ARENA_SIZE { return r32(c.mem, at - T_MEM) }
+            if at >= T_REG && at < T_REG + REGS {
+                if at == T_REG + 4 {
+                    let p = c.regs[0] & 0x7fff_ffff | c.regs[6] << 31
+                    let base = (T_MIB << 20) - 0x10000
+                    return if p >= base && p < base + 0x10000 { r32(c.tail, p - base) } else { 0 }
+                }
+                return c.regs[(at - T_REG) / 4]
+            }
+            // configuration space: the command register and BARs 0 and 5
+            match at { 0x1004 => 7, 0x1010 => T_BAR & U32 | 0xc, 0x1014 => T_BAR >> 32, 0x1024 => 0x7000_0000, _ => n & 0 }
+        })
+    }
+    fn mmio_w(at: u64, n: u64, v: u64) {
+        let _ = n
+        std.sync.Shared.with_mutex<Card, ()>(m, |mut c: Card| {
+            if at >= T_MEM && at < T_MEM + ARENA_SIZE { wr(mut c.mem, at - T_MEM, v, 4); c.dirty = true }
+            if at >= T_REG && at < T_REG + REGS { c_w(mut c, (at - T_REG) / 4, v) }
+        })
+    }
+    fn sync(mut ram: [u8]) { // a callback may not hold `ram`, so the card is taken out and put back
+        let c = std.sync.Shared.with_mutex<Card, Card>(m, |mut c: Card| { std.mem.replace(mut c, no_card()) })
+        if c.regs.len() != 0 { c_run(mut c, mut ram) }
+        std.sync.Shared.with_mutex<Card, ()>(m, |mut s: Card| { s = c })
+    }
+    fn tsc() -> u64 { std.sync.Shared.with_mutex<Card, u64>(m, |mut c: Card| { c.t = c.t + 2_000_000; c.t }) }
+    fn port_in(port: u64, n: u64) -> u64 { let _ = n; if port == 0x3fd { 0x20 } else { 0xffff_ffff } }
+    fn port_out(port: u64, n: u64, v: u64) { let _ = port & n & v }
+    fn rdmsr(n: u64) -> u64 { n & 0 }
+    fn wrmsr(n: u64, v: u64) { let _ = n & v }
+    fn cpuid(leaf: u64, word: u64) -> u64 { leaf & word & 0 }
+    fn cr3(pa: u64) { let _ = pa }
+    fn fpu_save(mut area: [u8]) { area[0] = 1 }
+    fn fpu_load(area: [u8]) { let _ = area[0] }
+    fn cr2() -> u64 { 0 }
+    fn log(c: u64) { let _ = c }
+    fn logged() -> u64 { 256 }
+    fn idle() -> u64 { IRQ_SPURIOUS }
+    fn halt() { }
+}
+
+/// Discovery binary with every block of IPS plus two the driver does not know.
+fn t_table(mut t: Vec<u8>) {
+    let ids: [(u64, u64, u64, u64, u64); 11] = [
+        (11, 0x02030a, 0x1260, 0xa000, 0x1c000), (12, 1, 5, 6, 7), (255, 0x0b000b, 0x16000, 0xdc0000, 0xe00000), (1, 0x0b000b, 0x16000, 0, 0),
+        (34, 0x000102, 0x1a000, 0, 0), (40, 0x030005, 0x10a0, 0, 0), (108, 0x010303, 0, 0x14, 0xd20), (41, 0x030005, 0xf20, 0, 0),
+        (42, 0x020205, 0x1260, 0xa000, 0), (271, 0x020003, 0x12, 0xc0, 0x34c0), (300, 2, 1, 1, 1),
+    ]
+    let at: u64 = 60
+    wr(mut t, at, 0x5344_5049, 4)
+    wr(mut t, at + 12, 1, 2) // one die, at 200
+    wr(mut t, at + 16, 200, 2)
+    wr(mut t, 202, ids.len(), 2)
+    let p: u64 = 204
+    for i in 0..ids.len() {
+        wr(mut t, p, ids[i].0 | 3 << 24, 4)
+        wr(mut t, p + 4, ids[i].1, 4)
+        wr(mut t, p + 8, ids[i].2, 4)
+        wr(mut t, p + 12, ids[i].3, 4)
+        wr(mut t, p + 16, ids[i].4, 4)
+        p = p + 20
+    }
+    wr(mut t, 0, 0x2821_1407, 4)
+    wr(mut t, 10, p, 2)
+    wr(mut t, 12, 60, 2)
+    seal(mut t)
+}
+/// Make the checksum right again, so damage reaches the parser.
+fn seal(mut t: Vec<u8>) {
+    let s: u64 = 0
+    for i in 10..std.num.max(r16(t, 10), 10) { s = s + t[i].to_u64() }
+    wr(mut t, 8, s, 2)
+}
+
+/// A firmware file of `n` bytes; every piece starts with 0xf00d0000 | its PSP type, where the header says it is.
+fn t_fw(mut k: Kernel, mut ram: Vec<u8>, dir: u64, name: [u8], file: u64) needs { Hw } fails { Errno } {
+    let n = create(mut k, mut ram, dir, name, REG)?
+    set_size(mut k, mut ram, n, 4096)?
+    let p = page_of(mut k, mut ram, n, 0, true)?
+    let w: [u64; 64] = [0; 64]
+    w[0] = 4096
+    w[1] = if file == 7 { 244 } else { 116 }
+    w[5] = 256
+    w[6] = 256
+    let at: u64 = 1024
+    for b in BLOBS {
+        if b[0].to_u64() != file || b[1] >= 105 || b[2] == 0 { continue }
+        let o = if b[3] == 0 { 256 } else { at }
+        if b[1] == 66 { continue } // like the real files: size 0 at offset 0
+        if b[3] != 0 { w[b[3].to_u64()] = if file == 0 { at - 256 } else { at } } // sizes below may be offsets as well
+        if b[1] != 102 { w[b[2].to_u64()] = 64 }
+        wr(mut ram, p + o, 0xf00d_0000 | b[1].to_u64(), 4)
+        at = at + 128
+    }
+    if file == 6 { w[10] = 8 }
+    let whole: u64 = match file { 1 => 18, 2 => 9, 3 => 3, 4 => 2, 5 => 1, 6 => 4, 7 => 8, _ => 102 }
+    wr(mut ram, p + 256, 0xf00d_0000 | whole, 4)
+    for i in 0..64u64 { wr(mut ram, p + i * 4, w[i], 4) }
+}
+fn t_mkdir(mut k: Kernel, mut ram: Vec<u8>, at: u64, name: [u8]) -> u64 needs { Hw } fails { Errno } { create(mut k, mut ram, at, name, 4)? }
+
+/// A machine with the card in slot 0 and, if asked, firmware on /data. Returns the firmware directory.
+fn t_gpu(mut k: Kernel, mut ram: Vec<u8>, fw: bool) -> u64 needs { Hw } fails { Errno } {
+    t_up(mut k, mut ram)?
+    k.mmio = T_REG
+    k.pci[0] = Pci { bdf: 0x300, id: 0x73df_1002, class: 0x030000, cfg: T_CFG, msi: 0, msix: 0 }
+    k.npci = 1
+    let d = child(k.nodes, 0, b"data") // the mount point is always there
+    d = t_mkdir(mut k, mut ram, d, b"firmware")?
+    d = t_mkdir(mut k, mut ram, d, b"amdgpu")?
+    if fw {
+        let names = [b"navy_flounder_sos.bin".to_vec(), b"navy_flounder_smc.bin".to_vec(), b"navy_flounder_sdma.bin".to_vec(), b"navy_flounder_ce.bin".to_vec(),
+            b"navy_flounder_pfp.bin".to_vec(), b"navy_flounder_me.bin".to_vec(), b"navy_flounder_mec.bin".to_vec(), b"navy_flounder_rlc.bin".to_vec()]
+        for i in 0..8u64 { t_fw(mut k, mut ram, d, names[i], i)? }
+    }
+    d
+}
+
+test "gpu: discovery, firmware, page tables, interrupts and a copy on the model card" {
+    if !CONFIG_AMDGPU_SHIM { return }
+    provide { FakeCard } {
+        let k = new_kernel()
+        let ram = t_boot(NATIVE)
+        Bench.deal(0)
+        let _ = t_gpu(mut k, mut ram, true)?
+        gpu_open(mut k, mut ram, 0)?
+        assert k.gpu.slot == 1 && k.gpu.mib == T_MIB
+        assert k.gpu.ver[GC] == 0xa0302 && k.gpu.ver[PSP] == 0xb000b && k.gpu.ver[8] == 0x30002
+        assert k.gpu.base[2] == 0x1c000 && k.gpu.base[NBIO * 3 + 2] == 0xd20
+        assert Bench.told().len() == 0 // looking changed nothing
+        let (n, bytes) = gpu_check(mut k, mut ram)?
+        assert n == 24 && bytes > 0
+        gpu_start(mut k, mut ram)?
+        assert k.gpu.step == 8 && k.gpu.err == 0 && k.gpu.bad == 0
+        assert Bench.bugs() == 0
+        let told = Bench.told()
+        let want: [u64; 26] = [
+            0x80000, 0x1000_0000, 0x10000, 0x20000, 0x20, 18 << 8 | 6, 5,
+            9 << 8 | 6, 3 << 8 | 6, 2 << 8 | 6, 1 << 8 | 6, 4 << 8 | 6, 4 << 8 | 6, 27 << 8 | 6, 28 << 8 | 6, 29 << 8 | 6, 65 << 8 | 6,
+            22 << 8 | 6, 20 << 8 | 6, 21 << 8 | 6, 26 << 8 | 6, 48 << 8 | 6, 25 << 8 | 6, 7 << 8 | 6, 8 << 8 | 6, 0x21,
+        ]
+        assert told.len() == want.len()
+        for i in 0..want.len() { assert told[i] == want[i] }
+        gpu_poll(mut k)
+        assert k.gpu.irqs == 2 && k.gpu.seq == 2
+        assert (try gpu_start(mut k, mut ram)) is .Err(Errno { e: 16 })
+        // the ring wraps many times
+        for i in 0..200u64 {
+            wr(mut ram, k.gpu.buf, i, 8)
+            gpu_copy(mut k, mut ram, k.gpu.gart, k.gpu.gart + 512, 8)?
+            assert r64(ram, k.gpu.buf + 512) == i
+        }
+        gpu_poll(mut k)
+        assert Bench.bugs() == 0
+        assert k.gpu.irqs == 2 + 200 % 128 // the interrupt ring holds 128 entries and had not been read
+    }
+}
+
+test "gpu: a card that stops answering ends in an error, never in a hang" {
+    if !CONFIG_AMDGPU_SHIM { return }
+    // PSP commands 1..22 unanswered; engine, firmware refusals, boot loader and TLB flush
+    for dead in [1u64, 2, 3, 4, 12, 22, 90, 92, 93, 94] {
+        provide { FakeCard } {
+            let k = new_kernel()
+            let ram = t_boot(NATIVE)
+            Bench.deal(dead)
+            let _ = t_gpu(mut k, mut ram, true)?
+            gpu_open(mut k, mut ram, 0)?
+            let r = try gpu_start(mut k, mut ram)
+            if dead == 92 { assert k.gpu.bad == 19 && k.gpu.step == 8 } // refused pieces are counted
+            else { assert r is .Err(Errno { e: 5 }) && k.gpu.err == 5 && k.gpu.step < 8 }
+            gpu_poll(mut k)
+        }
+    }
+    provide { FakeCard } {
+        let k = new_kernel()
+        let ram = t_boot(NATIVE)
+        Bench.deal(0)
+        let _ = t_gpu(mut k, mut ram, false)?
+        assert (try gpu_start(mut k, mut ram)) is .Err(Errno { e: 19 })
+        gpu_open(mut k, mut ram, 0)?
+        assert (try gpu_start(mut k, mut ram)) is .Err(Errno { e: 2 })
+        assert k.gpu.step == 0 // nothing was touched, so it may be tried again
+        k.gpu.ver[GC] = 0xa0300
+        assert (try gpu_start(mut k, mut ram)) is .Err(Errno { e: 45 })
+    }
+}
+
+test "gpu: damaged discovery tables and firmware headers are refused" (seed: u64) {
+    if !CONFIG_AMDGPU_SHIM { return }
+    provide { FakeCard } {
+        let s = seed | 1
+        let k = new_kernel()
+        let ram = t_boot(NATIVE)
+        Bench.deal(0)
+        let d = t_gpu(mut k, mut ram, true)?
+        for _ in 0..40u64 {
+            let at = t_pick(mut s, 430)
+            let v = t_pick(mut s, 256)
+            Bench.tail(at, v)
+            k.mmio = T_REG
+            k.gpu = no_gpu()
+            let _ = try gpu_open(mut k, mut ram, 0)
+        }
+        for _ in 0..200u64 {
+            let f = child(k.nodes, d, b"navy_flounder_rlc.bin")
+            if t_pick(mut s, 2) == 0 { f = child(k.nodes, d, b"navy_flounder_sos.bin") }
+            let p = page_of(mut k, mut ram, f, 0, true)?
+            let i = t_pick(mut s, 61)
+            let v = match t_pick(mut s, 3) { 0 => t_pick(mut s, 5000), 1 => U32 - t_pick(mut s, 300), _ => t_pick(mut s, 1 << 32) }
+            wr(mut ram, p + i * 4, v, 4)
+            for b in BLOBS {
+                if b[1] >= 105 { continue }
+                if (try fw_find(mut k, mut ram, b)) is .Ok((n, at, len)) { assert at + len <= k.nodes[n].size }
+            }
+        }
+    }
+}

@@ -93,6 +93,7 @@ fn probe(mut k: Kernel, mut ram: [u8]) needs { Hw } {
             else if CONFIG_NVME && d.class == 0x010802 { nvme_open(mut k, mut ram, d)? }
             else if CONFIG_NET && CONFIG_R8169 && k.net.kind == 0 && is_rtl(d.id) { rtl_open(mut k, mut ram, d)? }
             else if CONFIG_AUDIO && CONFIG_AUDIO_HDA && d.class & 0xffff00 == 0x040300 && k.audio.kind == 0 { hda_open(mut k, mut ram, d)? }
+            else if CONFIG_AMDGPU_SHIM && is_gpu(d) && k.gpu.slot == 0 { gpu_open(mut k, mut ram, i)? }
             else if XHCI && d.class == 0x0c0330 { xhci_open(mut k, mut ram, d)? }
         } catch { Errno { e } => {
             puts(b"pci ")

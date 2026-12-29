@@ -57,6 +57,28 @@ The IR rewriting depends on the exact 0.0.25 output. `scripts/setup.sh` pins tha
 - A native program cannot link Mesa: its libraries are FreeBSD binaries and need the kernel with `SANGUINALIS_COMPAT_FREEBSD=1`.
 - OpenGL programs take the whole screen; there is no way yet to show them in a desktop window.
 
+## AMD GPU (RX 6700, Navi 22): readiness
+
+**The driver has never run on an AMD card.** QEMU has none to offer. The register sequences come from AMD's published Linux 6.8 driver, and the tests run them against a model written from the same source, so an error of understanding could be in both. Expect the first `gpu start` on hardware to need work.
+
+| Part | State |
+|---|---|
+| Finding the card, VRAM size, IP discovery table | Runs at boot, read-only. Tested on the model; any AMD display card with a discovery table is listed |
+| Firmware files | The real files are parsed and bounds-checked in QEMU (`gpu check`); loading them is tested on the model only |
+| PSP boot loader, command ring, trusted memory, RLC autoload | Model only |
+| Memory translation for both hubs, 16 MiB GART | Model only |
+| Interrupt ring | Model only; polled at 250 Hz like every device, MSI only shortens the wait |
+| SDMA engine 0 with fences | Model only; `gpu start` proves it with a copy to VRAM and back |
+| Graphics and compute rings, user address spaces | Missing |
+| amdgpu's ioctls | Missing. radeonsi is compiled into the Mesa build but cannot find a device, so OpenGL stays on the CPU |
+| Display engine (DCN) | Missing. The screen keeps the mode the UEFI firmware set, which is enough for the console, the desktop and `/dev/dri/card0` |
+| Clocks, fans, power (SMU) | Its firmware is loaded; nothing is asked of it. The card stays at its boot clocks |
+| Video decoding, reset after a failed start | Missing. After a failure, power the machine off and on |
+
+`gpu start` is never run automatically. It refuses to touch anything but graphics 10.3.2 with PSP 11.0.11, needs all firmware files to be sound, and refuses if the visible picture overlaps the VRAM it would use.
+
+The firmware is AMD's, under its own licence, and is not part of this repository: `scripts/firmware.sh` fetches it.
+
 ## Audio gaps
 
 - Tested on QEMU's HDA codecs only. For Realtek codecs the driver walks the codec's own graph, opens every wired analog output at 0 dB and switches on external amplifiers; codec-specific fix-ups that some boards need are not included.

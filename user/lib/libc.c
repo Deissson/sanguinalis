@@ -172,7 +172,7 @@ int atoi(const char *s) { return strtol(s, 0, 10); }
 const char *strerror(int e)
 {
 	static const struct { char e; const char *s; } t[] = { { ENOENT, "not found" }, { ESRCH, "no such process" }, { EIO, "I/O error" },
-		{ ENOEXEC, "not an executable" }, { ENOMEM, "out of memory" }, { EACCES, "permission denied" }, { EEXIST, "exists" },
+		{ ENOEXEC, "wrong file format" }, { EBUSY, "busy" }, { ENODEV, "no such device" }, { ENOTSUP, "not supported" }, { ENOMEM, "out of memory" }, { EACCES, "permission denied" }, { EEXIST, "exists" },
 		{ ENOTDIR, "not a directory" }, { EISDIR, "is a directory" }, { EINVAL, "invalid argument" }, { ENOSPC, "no space" },
 		{ EROFS, "read-only file system" }, { ETIMEDOUT, "timed out" }, { ECONNREFUSED, "connection refused" },
 		{ EHOSTUNREACH, "no route or name" }, { ENXIO, "no such device" }, { ENOTEMPTY, "directory not empty" }, { ENOSYS, "not supported" } };

@@ -2,7 +2,7 @@
 
 ## Stage 3 (branch `sanguinalis-stage3`)
 
-Next step: milestone 10, `CONFIG_AMDGPU_SHIM`.
+Next step: milestone 11, `scripts/build_and_install_usb.sh` and the final audit.
 
 Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
 
@@ -16,7 +16,8 @@ Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
 | 6 virtio-net, r8169, IPv4/TCP/UDP, sockets | 98421 | 592 | 403264 | 107648 | 116389 | 592 | 403264 | 124032 | `scripts/test.sh` 34 of 34 (TCP under random loss and reordering, malformed packets, 12 seeds each), `scripts/smoke.sh` 33 of 33. `scripts/net_test.py`: DHCP, ping, DNS, 3 MB HTTP download and three parallel uploads, compared byte for byte, on virtio-net and on the r8169 driver with an RTL8139C+ |
 | 7 Intel HDA, `/dev/audio0` graph | 105813 | 592 | 403264 | 115840 | 123634 | 592 | 403264 | 132224 | `scripts/test.sh` 36 of 36, `scripts/smoke.sh` 37 of 37. `scripts/audio_test.py` checks the WAV file QEMU records: 440 Hz, amplitude, no gaps, two tones mixed, two recorders with equal samples, and silence without a card |
 | 8 framebuffer, console, desktop | 111772 | 592 | 407424 | 119936 | 129652 | 592 | 407424 | 140416 | `scripts/test.sh` 38 of 38, `scripts/smoke.sh` 39 of 39. `scripts/gui_test.py` boots through UEFI, clicks and types in the desktop, reads the text back from the screen, and leaves `build/desktop_test.ppm` |
-| 9 `/dev/dri`, threads, Mesa | 121956 | 592 | 407424 | 128128 | 145364 | 592 | 407424 | 156800 | `scripts/test.sh` 42 of 42, `scripts/smoke.sh` 42 of 42, twice. `scripts/drm_test.py`: a native program sets modes and flips dumb buffers; unmodified Mesa 25.2.8 (GBM, EGL, OpenGL ES 3.1, softpipe) draws a shaded triangle, checked with `glReadPixels` and on the screen (`build/mesa_test.ppm`). `thr`: 444 pthread checks |
+| 9 `/dev/dri`, threads, Mesa | 121956 | 592 | 407424 | 128128 | 145364 | 592 | 407424 | 156800 | `scripts/test.sh` 42 of 42, `scripts/smoke.sh` 42 of 42, twice. `scripts/drm_test.py`: a native program sets modes and flips dumb buffers; unmodified Mesa 25.2.8 (GBM, EGL, OpenGL ES 3.1, softpipe) draws a shaded triangle, checked with `glReadPixels` and on the screen (`build/mesa_test.ppm`). `thr`: 446 pthread checks |
+| 10 AMD GPU driver, firmware loading | 133054 | 592 | 407424 | 140416 | 156868 | 592 | 407424 | 164992 | `scripts/test.sh` 45 of 45, `scripts/smoke.sh` 43 of 43. Against a software model of the card (`kernel/gpu_tests.blood`), and AMD's real firmware files checked in QEMU (21 pieces, 1955912 bytes); never on a real card. With `CONFIG_AMDGPU_SHIM=0` the native kernel is 121988 bytes of text and has no GPU code |
 
 ## Stage 2 record
 

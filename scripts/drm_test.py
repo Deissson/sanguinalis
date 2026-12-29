@@ -1,5 +1,6 @@
 """Programs that draw through /dev/dri, checked by what they leave on the screen.
 kms: a native program with dumb buffers in the native kernel, mode set and page flips.
+gpu: the AMD driver in a machine with an AMD card it must refuse (QEMU's Rage 128): it stays out of the way, and accepts AMD's real firmware files.
 mesa: tests/gl.c, a FreeBSD program using unmodified Mesa (GBM, EGL, OpenGL ES) from scripts/mesa.sh on the data disk;
 leaves build/mesa_test.ppm. Usage: drm_test.py [case]..."""
 import os, re, subprocess, sys, threading
@@ -50,11 +51,23 @@ def kms():
     return "" if px(0, 0) == (255, 255, 255) == px(.9999, .9999) else "no frame"
 
 
+def gpu():
+    fw = os.path.exists(R + "/.toolchain/fw/navi22/LICENSE")
+    disk = O + "/gpu.img"
+    subprocess.run([R + "/scripts/data.sh", disk, "8", *(["firmware"] if fw else [])], check=True)
+    env = dict(os.environ, SANGUINALIS_COMPAT_FREEBSD="0", LIMIT="30", QEMU_ARGS=f"-drive if=none,id=d,format=raw,file={disk} -device virtio-blk-pci,drive=d -device ati-vga,romfile=")
+    p = subprocess.run([R + "/scripts/run.sh", "/bin/sh", "/etc/rc.gpu"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    t = p.stdout.decode(errors="replace").replace("\r", "")
+    want = ["gpu: firmware ok, 21 pieces, 1955912 bytes" if fw else "gpu: firmware in /data/firmware/amdgpu: not found", "gpu: state: no usable AMD card", "gpu: start: no usable AMD card", "done"]
+    miss = [w for w in want if w not in t]
+    return f"missing {miss}: {t[-300:]}" if miss or p.returncode else "" if fw else "skip"
+
+
 def mesa():
     if not os.path.exists(R + "/.toolchain/mesa/root/data/mesa/bin/gl"):
         return "skip"
     disk = O + "/data.img"
-    subprocess.run([R + "/scripts/mesa_disk.sh", disk], check=True)
+    subprocess.run([R + "/scripts/data.sh", disk, "64", "mesa"], check=True)
     err, t, w, h, px = boot("mesa", "1", ["/data/mesa/bin/gl", "4", "2"], b"picture on screen",
                             f"-drive if=none,id=d,format=raw,file={disk} -device virtio-blk-pci,drive=d", "384")
     if err:
@@ -71,7 +84,7 @@ def mesa():
     return ""
 
 
-CASES = {"kms": kms, "mesa": mesa}
+CASES = {"kms": kms, "gpu": gpu, "mesa": mesa}
 os.makedirs(O, exist_ok=True)
 names, res = sys.argv[1:] or list(CASES), {}
 ts = [threading.Thread(target=lambda n=n: res.__setitem__(n, CASES[n]())) for n in names]
@@ -79,5 +92,5 @@ ts = [threading.Thread(target=lambda n=n: res.__setitem__(n, CASES[n]())) for n 
 [t.join() for t in ts]
 for n in names:
     why = res.get(n, "the test itself failed")
-    print(f"skip drm-{n}: run scripts/mesa.sh first" if why == "skip" else f"FAIL drm-{n}: {why}" if why else f"ok   drm-{n}")
+    print(f"skip drm-{n}: run scripts/{'mesa' if n == 'mesa' else 'firmware'}.sh first" if why == "skip" else f"FAIL drm-{n}: {why}" if why else f"ok   drm-{n}")
 sys.exit(any(res.get(n, 1) not in ("", "skip") for n in names))

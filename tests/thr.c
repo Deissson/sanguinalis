@@ -1,5 +1,7 @@
 /* pthread checks against the FreeBSD personality: every primitive libthr builds on _umtx_op and thr_*. */
 #include <errno.h>
+#include <sys/types.h>
+#include <sys/thr.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -67,6 +69,11 @@ static void *sleeper(void *v) { pthread_mutex_lock(&mu); pthread_cond_wait(&cv2,
 static void on(int s) { hits += 100; }
 static void *spin(void *v) { while (!gone) usleep(1000); return v; }
 
+/* addresses the processor refuses to load must not reach it */
+static int refused(void *start, void *tls) {
+	static char st[4096]; struct thr_param p = { .start_func = (void (*)(void *))start, .stack_base = st, .stack_size = sizeof st, .tls_base = tls };
+	int r = thr_new(&p, sizeof p); usleep(1000); return r && errno == EINVAL; }
+
 int main(void) {
 	pthread_t t[N]; void *r; struct timespec ts, t0, t1;
 	T(!pthread_barrier_init(&bar, 0, N)); T(!sem_init(&sem, 0, 0)); T(!pthread_key_create(&key, bye));
@@ -74,6 +81,7 @@ int main(void) {
 	for (int i = 0; i < N; i++) T(!sem_wait(&sem));
 	for (long i = 0; i < N; i++) { T(!pthread_join(t[i], &r)); T((long)r == i * 2); }
 	T(counter == N * LOOPS); T(torn == 0); T(shared == 3 * 2 * ((LOOPS + 63) / 64)); T(turn == 20 * N); T(inits == 1); T(hits == N); T(tls == 7);
+	T(refused((void *)(1ul << 63), 0)); T(refused((void *)spin, (void *)(1ul << 63)));
 	/* time-outs */
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 30000000; if (ts.tv_nsec >= 1000000000) ts.tv_nsec -= 1000000000, ts.tv_sec++;
