@@ -12,3 +12,7 @@ scripts/smoke.sh    # boot every test case and check the results
 ```
 
 `kernel/` is the kernel (`boot.S` holds all assembly), `rootfs/` and `tests/` feed the boot image. See [COMPAT_MATRIX.md](COMPAT_MATRIX.md), [DECISIONS.md](DECISIONS.md), [BLOCKERS.md](BLOCKERS.md) and [AGENT_STATE.md](AGENT_STATE.md).
+
+## License
+
+[BSD 2-Clause](LICENSE). It covers this repository only; what `scripts/setup.sh` downloads (Blood, QEMU, FreeBSD) keeps its own licenses.
