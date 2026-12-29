@@ -2,7 +2,16 @@
 
 ## Stage 3 (branch `sanguinalis-stage3`)
 
-Next step: milestone 11, `scripts/build_and_install_usb.sh` and the final audit.
+All eleven milestones are done. Next step: write the image to a real stick and boot the target machine (README, "Build a USB stick"); then `gpu check` and, with nothing unsaved, `gpu start`. Open defect and hardware gaps: `BLOCKERS.md`.
+
+Last build of `scripts/build_and_install_usb.sh --image-only`, bytes:
+
+| `SANGUINALIS_COMPAT_FREEBSD` | text | data | bss | `kernel.elf` | `ramfs.img` | USB image, 256 MiB of data |
+|---|---|---|---|---|---|---|
+| 0 | 133054 | 592 | 407424 | 140416 | 180224 | 312475648 |
+| 1 | 156868 | 592 | 407424 | 164992 | 10952704 | 322961408 |
+
+Sections by `readelf -S`, sizes in hexadecimal: `.text` 1f846 / 24ce4, `.rodata` f60 / 17c8, `.data` 250, `.bss` 63780, `.note` 18.
 
 Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
 
@@ -18,6 +27,7 @@ Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
 | 8 framebuffer, console, desktop | 111772 | 592 | 407424 | 119936 | 129652 | 592 | 407424 | 140416 | `scripts/test.sh` 38 of 38, `scripts/smoke.sh` 39 of 39. `scripts/gui_test.py` boots through UEFI, clicks and types in the desktop, reads the text back from the screen, and leaves `build/desktop_test.ppm` |
 | 9 `/dev/dri`, threads, Mesa | 121956 | 592 | 407424 | 128128 | 145364 | 592 | 407424 | 156800 | `scripts/test.sh` 42 of 42, `scripts/smoke.sh` 42 of 42, twice. `scripts/drm_test.py`: a native program sets modes and flips dumb buffers; unmodified Mesa 25.2.8 (GBM, EGL, OpenGL ES 3.1, softpipe) draws a shaded triangle, checked with `glReadPixels` and on the screen (`build/mesa_test.ppm`). `thr`: 446 pthread checks |
 | 10 AMD GPU driver, firmware loading | 133054 | 592 | 407424 | 140416 | 156868 | 592 | 407424 | 164992 | `scripts/test.sh` 45 of 45, `scripts/smoke.sh` 43 of 43. Against a software model of the card (`kernel/gpu_tests.blood`), and AMD's real firmware files checked in QEMU (21 pieces, 1955912 bytes); never on a real card. With `CONFIG_AMDGPU_SHIM=0` the native kernel is 121988 bytes of text and has no GPU code |
+| 11 USB image and installer | 133054 | 592 | 407424 | 140416 | 156868 | 592 | 407424 | 164992 | `scripts/smoke.sh` 45 of 45. The finished image boots through UEFI, keeps a file over power-off and reboot, and passes `e2fsck`; `sfdisk --verify`, `parted` and `fdisk` accept its GPT. `scripts/usb_test.sh`: 22 cases of the installer against imaginary disks; no real disk was written |
 
 ## Stage 2 record
 

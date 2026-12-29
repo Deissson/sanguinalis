@@ -63,6 +63,7 @@ extra audio python3 "$R/scripts/audio_test.py" # by itself: QEMU loses samples o
 wait
 extra disk "$R/scripts/disk_test.sh"
 extra input python3 "$R/scripts/input_test.py"
+extra usb "$R/scripts/usb_test.sh"
 extra gui python3 "$R/scripts/gui_test.py"
 extra drm python3 "$R/scripts/drm_test.py"
 extra net python3 "$R/scripts/net_test.py"

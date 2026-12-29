@@ -90,6 +90,12 @@ The firmware is AMD's, under its own licence, and is not part of this repository
 - Files stop at 1 GiB; the table of known files and directories holds 1024, so one directory with more entries than that cannot be opened. Names over 57 bytes are not shown.
 - There is no journal: after a power cut run `e2fsck` on the data partition.
 
+## USB installer gaps
+
+- The installer has been tested with stand-ins for `lsblk`, `dd` and `umount`, never with a real stick.
+- The image is written in full, empty space included, so a large `--data-size` takes long. The rest of a larger stick stays unused, and the backup partition table sits at the end of the image, not of the stick; UEFI accepts that, partitioning tools offer to move it.
+- Limine is not signed: Secure Boot must be off.
+
 ## Not verified
 
 - FreeBSD output was not compared side by side with a real FreeBSD system; expectations come from the 15.0 sources.
