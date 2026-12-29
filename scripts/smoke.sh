@@ -30,11 +30,17 @@ case_() {
 NRC='^rc: pid 1 on Sanguinalis$~^Sanguinalis 0.3~^d +0 etc$~^redirected$~^again$~^/etc$~^false status 1$~^and-or ok$~^var value$~^child status 3$~^background$~^waited 0$~^missing status 127$~^sh: nosuch: not found$~^cat: /nope: not found$~, 0 failed~^abi status 0$~init: status 1280'
 FRC='FreeBSD.*amd64~^uname$~^redirected$~^again$~^cwd /etc$~^loop 3$~^nologin status 1$~^subshell status 3$~caught USR1~^background$~^waited 0$~nosuch: not found~^missing status 127$~, 0 failed~^abi status 0$~init: status 1280'
 F=/compat/freebsd
+STRESS='^hog: slept [0-9]+ ms$~^stress: ok$~init: status 0'
+case_ native stress 0 "$STRESS" /bin/stress
 case_ native echo 0 '^hello native$~init: status 0' /bin/echo hello native
 case_ native missing 98 '^boot: error 2$' /bin/nosuch
 case_ native sh 5 "$NRC" /bin/sh /etc/rc
 CPU=max case_ native sh-cpumax 5 "$NRC" /bin/sh /etc/rc
 MEM=32 case_ native sh-32m 5 "$NRC" /bin/sh /etc/rc
+MEM=16384 case_ native stress-16g 0 "$STRESS" /bin/stress
+UEFI=1 MEM=512 CPU=max case_ native uefi-stress 0 "$STRESS" /bin/stress
+UEFI=1 MEM=6144 case_ native uefi-6g 0 "$STRESS" /bin/stress
+UEFI=1 MEM=16384 CPU=max case_ freebsd uefi-16g 0 '^dyn: 24 checks, 0 failed$~init: status 0' $F/static/dyn
 case_ freebsd echo 0 '^hello freebsd$~init: status 0' $F/static/echo hello freebsd
 case_ freebsd nologin 1 'This account is currently not available' $F/usr/sbin/nologin
 case_ freebsd ls 0 ' bin$~ dev$~ etc$~ tmp$' $F/static/ls -la /

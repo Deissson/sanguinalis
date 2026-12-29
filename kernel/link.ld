@@ -1,4 +1,4 @@
-ENTRY(start32)
+ENTRY(start64) /* PVH enters at start32, named by the note */
 KBASE = 0xffffffffc0000000;
 PHDRS { text PT_LOAD FLAGS(5); ro PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); note PT_NOTE FLAGS(4); }
 SECTIONS

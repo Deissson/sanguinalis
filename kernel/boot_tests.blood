@@ -5,34 +5,43 @@ fn t_info(mut ram: Vec<u8>, initrd: u64) {
     wr(mut ram, 0x10c, if initrd != 0 { 1 } else { 0 }, 4)
     wr(mut ram, 0x110, 0x200, 8)
     wr(mut ram, 0x118, 0x300, 8)
+    wr(mut ram, 0x120, 0x333, 8)
     wr(mut ram, 0x128, 0x400, 8)
-    wr(mut ram, 0x130, 2, 4)
+    wr(mut ram, 0x130, 3, 4)
     wr(mut ram, 0x200, initrd, 8)
     wr(mut ram, 0x208, 0x123, 8)
-    wr(mut ram, 0x300, 0x6968, 8)
-    // reserved [0, 0x800), usable [0x800, 0x9000)
-    wr(mut ram, 0x400, 0, 8); wr(mut ram, 0x408, 0x800, 8); wr(mut ram, 0x410, 2, 4)
-    wr(mut ram, 0x418, 0x800, 8); wr(mut ram, 0x420, 0x8800, 8); wr(mut ram, 0x428, 1, 4)
+    let map: [u64; 9] = [0, 0x9fc00, 1, 0x9fc00, 0x400, 2, 0x100000, 0x7ff00800, 1]
+    for i in 0..9u64 { wr(mut ram, 0x400 + i * 8, map[i], 8) }
 }
 
-test "boot_info finds usable memory, the command line and the initrd" {
-    let ram = Vec.filled<u8>(0x10000, 0)
+test "boot_info reads a PVH start-info block and skips the first megabyte" {
+    let ram = Vec.filled<u8>(0x1000, 0)
     t_info(mut ram, 0x7000)
-    let b = boot_info(ram, 0x100, 0x2000)?
-    assert b.end == 0x7000 && b.initrd == 0x7000 && b.initrd_len == 0x123 && b.cmd == 0x300 && b.cmd_len == 2
+    let b = boot_info(ram, 0x100)?
+    assert b.n == 1 && b.base[0] == 0x100000 && b.end[0] == 0x80000000
+    assert b.initrd == 0x7000 && b.initrd_len == 0x123 && b.cmd == 0x300 && b.rsdp == 0x333
     t_info(mut ram, 0)
-    assert boot_info(ram, 0x100, 0x2000)?.end == 0x9000
+    assert boot_info(ram, 0x100)?.initrd == 0
+    assert (try boot_info(ram, 0x108)) is .Err(Errno { e: 22 })
 }
 
-test "boot_info refuses an initrd outside the RAM window" {
-    let ram = Vec.filled<u8>(0x10000, 0)
-    t_info(mut ram, 0xff00)
-    assert (try boot_info(ram, 0x100, 0x2000)) is .Err(Errno { e: 27 })
-}
-
-test "boot_info refuses a bad magic or no memory" {
-    let ram = Vec.filled<u8>(0x10000, 0)
-    assert (try boot_info(ram, 0x100, 0x2000)) is .Err(Errno { e: 22 })
-    t_info(mut ram, 0)
-    assert (try boot_info(ram, 0x100, 0x9000)) is .Err(Errno { e: 12 })
+test "boot_info reads Limine responses through their direct map" {
+    let ram = Vec.filled<u8>(0x2000, 0)
+    let hh: u64 = 0xffff_8000_0000_0000
+    // a request array at 0x100 with responses at 0x1000, 0x1100, ...
+    for i in 0..6u64 {
+        wr(mut ram, 0x100 + i * 48, 0xc7b1dd30df4c8b88, 8)
+        wr(mut ram, 0x100 + i * 48 + 40, hh + 0x1000 + i * 0x100, 8)
+    }
+    let put: [u64; 42] = [
+        0x1008, hh, 0x1108, 2, 0x1110, hh + 0x1180, 0x1180, hh + 0x1190, 0x1188, hh + 0x11b0, // memory map
+        0x1190, 0x100000, 0x1198, 0x5000, 0x11a0, 6, 0x11b0, 0x1_0000_0000, 0x11b8, 0x3_8000_0000, 0x11c0, 0,
+        0x1208, 1, 0x1210, hh + 0x1280, 0x1280, hh + 0x1290, 0x1290, hh + 0xe000_0000, 0x1298, 1280, 0x12a0, 800, 0x12a8, 5120, 0x12b0, 32,
+        0x1408, 0x9abc, 0x1508, hh + 0x77,
+    ]
+    for i in 0..21u64 { wr(mut ram, put[i * 2], put[i * 2 + 1], 8) }
+    let b = boot_info(ram, 0x100)?
+    assert b.n == 1 && b.base[0] == 0x1_0000_0000 && b.end[0] == 0x4_8000_0000
+    assert b.fb.pa == 0xe000_0000 && b.fb.w == 1280 && b.fb.h == 800 && b.fb.pitch == 5120
+    assert b.rsdp == 0x9abc && b.cmd == 0x77 && b.initrd == 0
 }

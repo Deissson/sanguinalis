@@ -1,28 +1,94 @@
-/// PVH `hvm_start_info` parsing (Xen docs/misc/pvh.pandoc layout).
+/// What the boot loader says about the machine: either PVH's `hvm_start_info` (QEMU -kernel) or the
+/// responses to our Limine requests (UEFI). Both become the same `Boot`.
 namespace kernel
 
-@derive(Copy) struct Boot { end: u64, initrd: u64, initrd_len: u64, cmd: u64, cmd_len: u64 }
+const NREG: u64 = 24
 
-/// `at` is the physical start of usable memory after the kernel. RAM ends at the first of: the
-/// containing usable region, the 1 GiB window, or an initrd placed above the kernel. An initrd outside the
-/// window (QEMU with more than 1 GiB) is EFBIG.
-fn boot_info(ram: [u8], info: u64, at: u64) -> Boot fails { Errno } {
-    let b = Boot { end: 0, initrd: 0, initrd_len: 0, cmd: r64(ram, info + 24), cmd_len: 0 }
-    if r32(ram, info) != 0x336ec578 { fail Errno { e: EINVAL } }
+@derive(Copy) @repr(C) struct Fb { pa: u64, w: u64, h: u64, pitch: u64 } // 32 bits per pixel, 0x00rrggbb
+
+struct Boot {
+    initrd: u64
+    initrd_len: u64
+    cmd: u64      // NUL-terminated, 0 for none
+    rsdp: u64
+    fb: Fb
+    n: u64        // usable RAM above 1 MiB, before anything is carved out
+    base: [u64; 24]
+    end: [u64; 24]
+}
+
+fn usable(mut b: Boot, base: u64, end: u64) {
+    let a = (std.num.max(base, 0x100000) + 4095) & ADDR
+    let e = end & ADDR
+    if a < e && b.n < NREG {
+        b.base[b.n] = a
+        b.end[b.n] = e
+        b.n = b.n + 1
+    }
+}
+
+fn boot_info(ram: [u8], info: u64) -> Boot fails { Errno } {
+    let b = Boot { initrd: 0, initrd_len: 0, cmd: 0, rsdp: 0, fb: Fb { pa: 0, w: 0, h: 0, pitch: 0 }, n: 0, base: [0; 24], end: [0; 24] }
+    if r32(ram, info) == 0x336ec578 { pvh_info(mut b, ram, info) }
+    else if r64(ram, info) == 0xc7b1dd30df4c8b88 { limine_info(mut b, ram, info)? }
+    else { fail Errno { e: EINVAL } }
+    if b.n == 0 { fail Errno { e: ENOMEM } }
+    b
+}
+
+/// Xen docs/misc/pvh.pandoc.
+fn pvh_info(mut b: Boot, ram: [u8], info: u64) {
+    b.cmd = r64(ram, info + 24)
+    b.rsdp = r64(ram, info + 32)
     let map = r64(ram, info + 40)
     for i in 0..r32(ram, info + 48) {
-        let base = r64(ram, map + i * 24)
-        let end = base + r64(ram, map + i * 24 + 8)
-        if r32(ram, map + i * 24 + 16) == 1 && base <= at && at < end { b.end = std.num.min(end, ram.len()) & ADDR }
+        let at = map + i * 24
+        if r32(ram, at + 16) == 1 { usable(mut b, r64(ram, at), r64(ram, at).wrapping_add(r64(ram, at + 8))) }
     }
     if r32(ram, info + 12) != 0 {
         let m = r64(ram, info + 16)
         b.initrd = r64(ram, m)
         b.initrd_len = r64(ram, m + 8)
-        if b.initrd > ram.len() || b.initrd_len > ram.len() - b.initrd { fail Errno { e: EFBIG } }
-        if b.initrd >= at { b.end = std.num.min(b.end, b.initrd & ADDR) }
     }
-    if b.end <= at { fail Errno { e: ENOMEM } }
-    while b.cmd != 0 && ram[b.cmd + b.cmd_len] != 0 { b.cmd_len = b.cmd_len + 1 }
-    b
+}
+
+/// Limine boot protocol, base revision 3. `at` is the request array in boot.S; pointers in responses are
+/// virtual addresses inside Limine's own direct map at `hhdm`.
+fn limine_info(mut b: Boot, ram: [u8], at: u64) fails { Errno } {
+    let rsp: [u64; 6] = [0; 6]
+    let hhdm: u64 = 0
+    for i in 0..6u64 {
+        let p = r64(ram, at + i * 48 + 40)
+        if i == 0 { hhdm = r64(ram, limine_first(ram, p)? + 8) }
+        rsp[i] = if p >= hhdm { p - hhdm } else { 0 }
+    }
+    if rsp[1] == 0 { fail Errno { e: ENOMEM } }
+    let list = r64(ram, rsp[1] + 16) - hhdm
+    for i in 0..r64(ram, rsp[1] + 8) {
+        let e = r64(ram, list + i * 8) - hhdm
+        if r64(ram, e + 16) == 0 { usable(mut b, r64(ram, e), r64(ram, e) + r64(ram, e + 8)) }
+    }
+    if rsp[2] != 0 && r64(ram, rsp[2] + 8) != 0 {
+        let f = r64(ram, r64(ram, rsp[2] + 16) - hhdm) - hhdm
+        if r16(ram, f + 32) == 32 { b.fb = Fb { pa: r64(ram, f) - hhdm, w: r64(ram, f + 8), h: r64(ram, f + 16), pitch: r64(ram, f + 24) } }
+    }
+    if rsp[3] != 0 && r64(ram, rsp[3] + 8) != 0 {
+        let f = r64(ram, r64(ram, rsp[3] + 16) - hhdm) - hhdm
+        b.initrd = r64(ram, f + 8) - hhdm
+        b.initrd_len = r64(ram, f + 16)
+    }
+    if rsp[4] != 0 { let p = r64(ram, rsp[4] + 8); b.rsdp = if p >= hhdm { p - hhdm } else { p } }
+    if rsp[5] != 0 { b.cmd = r64(ram, rsp[5] + 8) - hhdm }
+}
+
+/// The first response says where the direct map is, but is itself addressed through it. Limine aligns the map to
+/// 1 GiB at least and to 512 GiB without KASLR, so the offset is whatever makes the response describe itself.
+fn limine_first(ram: [u8], p: u64) -> u64 fails { Errno } {
+    let s: u64 = 39
+    while s >= 30 {
+        let pa = p & ((1 << s) - 1)
+        if pa != 0 && pa < ram.len() - 16 && r64(ram, pa + 8) == p - pa { return pa }
+        s = s - 1
+    }
+    fail Errno { e: EFAULT }
 }

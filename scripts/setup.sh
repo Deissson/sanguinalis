@@ -13,12 +13,22 @@ if [ ! -x blood/blood ]; then
 	mkdir -p blood && tar xzf "dl/$a" -C blood
 fi
 
-if [ ! -x qemu/usr/bin/qemu-system-x86_64 ]; then # unpacked, not installed
-	mkdir -p apt/state/lists/partial apt/cache/archives/partial debs qemu
-	O="-o Dir::State=$T/apt/state -o Dir::State::status=/var/lib/dpkg/status -o Dir::Cache=$T/apt/cache -o APT::Sandbox::User=root"
-	apt-get $O update >/dev/null
+O="-o Dir::State=$T/apt/state -o Dir::State::status=/var/lib/dpkg/status -o Dir::Cache=$T/apt/cache -o APT::Sandbox::User=root"
+index() { [ -d apt/state ] || { mkdir -p apt/state/lists/partial apt/cache/archives/partial; apt-get $O update >/dev/null; }; }
+if [ ! -x qemu/usr/bin/qemu-system-x86_64 ]; then # Ubuntu packages, unpacked rather than installed
+	mkdir -p debs qemu; index
 	(cd debs && apt-get $O download $(apt-get $O -s install --no-install-recommends qemu-system-x86 | awk '/^Inst/{print $2}'))
 	for d in debs/*.deb; do dpkg -x "$d" qemu; done
+fi
+
+if [ ! -x tools3/usr/sbin/sfdisk ]; then # UEFI firmware for QEMU and disk-image tools
+	mkdir -p debs3 tools3; index
+	(cd debs3 && apt-get $O download ovmf mtools fdisk libfdisk1 parted libparted2t64 dosfstools meson)
+	for d in debs3/*.deb; do dpkg -x "$d" tools3; done
+fi
+if [ ! -s limine/BOOTX64.EFI ]; then
+	git clone -q --depth 1 -b v9.6.7-binary https://github.com/limine-bootloader/limine limine
+	echo "c1d6c34cf827e0c5cb0f3546d2db8568dd29aae26833a6332db5532b823503c3  limine/BOOTX64.EFI" | sha256sum -c
 fi
 
 blob() { # image layer-digest output: official FreeBSD images on Docker Hub

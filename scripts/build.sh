@@ -31,7 +31,7 @@ clang -c -nostdinc boot.S -o "$O/boot.o"
 # Every blood trap reports through one stub.
 traps=$(llvm-nm -u "$O/kernel.o" | awk '/__blood_trap/{printf " --defsym=%s=blood_trap", $2}')
 # shellcheck disable=SC2086
-ld.lld -T link.ld --gc-sections --icf=all --build-id=none -z max-page-size=16 -Map="$O/kernel.map" $traps \
+ld.lld -T link.ld --gc-sections --icf=all --build-id=none -z max-page-size=4096 -Map="$O/kernel.map" $traps \
 	"$O/boot.o" "$O/kernel.o" -o "$O/kernel.sym.elf"
 llvm-strip -s "$O/kernel.sym.elf" -o "$O/kernel.elf"
 llvm-size "$O/kernel.elf"

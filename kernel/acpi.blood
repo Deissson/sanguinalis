@@ -1,0 +1,120 @@
+/// The few ACPI facts the kernel needs, read straight from the tables: no AML interpreter.
+namespace kernel
+
+@derive(Copy) @repr(C) struct Acpi {
+    pm_tmr: u64      // I/O port of the 3.579545 MHz timer, 0 if none
+    pm1a: u64        // PM1 control ports and their S5 sleep types
+    pm1b: u64
+    s5a: u64
+    s5b: u64         // valid when `s5` is 1
+    s5: u64
+    smi: u64         // SMI command port and the value that switches ACPI mode on
+    enable: u64
+    reset_space: u64 // reset register: 0 memory, 1 I/O; `reset` 0 if absent
+    reset: u64
+    reset_val: u64
+    cpus: u64
+    ecam: u64        // PCI Express configuration space of segment 0, 0 if absent
+    bus0: u64
+    bus1: u64
+}
+fn no_acpi() -> Acpi {
+    Acpi { pm_tmr: 0, pm1a: 0, pm1b: 0, s5a: 0, s5b: 0, s5: 0, smi: 0, enable: 0, reset_space: 0, reset: 0, reset_val: 0, cpus: 1, ecam: 0, bus0: 0, bus1: 0 }
+}
+
+/// Length of the table at `pa`, or 0 if any of it lies outside `ram`.
+fn table_len(ram: [u8], pa: u64) -> u64 {
+    if pa == 0 || pa >= ram.len() - 64 { return 0 }
+    let n = r32(ram, pa + 4)
+    if n < 36 || n > ram.len() - pa { 0 } else { n }
+}
+
+/// Tables are firmware data: every length is checked, and anything malformed is skipped.
+fn acpi_scan(ram: [u8], rsdp: u64) -> Acpi {
+    let a = no_acpi()
+    if rsdp == 0 || rsdp >= ram.len() - 64 || r64(ram, rsdp) != 0x2052545020445352 { return a } // "RSD PTR "
+    let wide = ram[rsdp + 15] >= 2 && r64(ram, rsdp + 24) != 0
+    let root = if wide { r64(ram, rsdp + 24) } else { r32(ram, rsdp + 16) }
+    let step: u64 = if wide { 8 } else { 4 }
+    let n = table_len(ram, root)
+    let i: u64 = 36
+    while i + step <= n {
+        let t = if wide { r64(ram, root + i) } else { r32(ram, root + i) }
+        i = i + step
+        let len = table_len(ram, t)
+        if len == 0 { continue }
+        match r32(ram, t) {
+            0x50434146 => if len >= 116 { fadt(mut a, ram, t, len) }, // "FACP"
+            0x43495041 => madt(mut a, ram, t, len), // "APIC"
+            0x4746434d => if len >= 60 && r16(ram, t + 52) == 0 { // "MCFG"
+                a.ecam = r64(ram, t + 44)
+                a.bus0 = ram[t + 54].to_u64()
+                a.bus1 = ram[t + 55].to_u64()
+            },
+            _ => {}
+        }
+    }
+    a
+}
+
+fn fadt(mut a: Acpi, ram: [u8], t: u64, len: u64) {
+    a.smi = r32(ram, t + 48)
+    a.enable = ram[t + 52].to_u64()
+    a.pm1a = r32(ram, t + 64)
+    a.pm1b = r32(ram, t + 68)
+    a.pm_tmr = r32(ram, t + 76)
+    if len >= 129 && r32(ram, t + 112) >> 10 & 1 != 0 { // RESET_REG_SUP
+        a.reset_space = ram[t + 116].to_u64()
+        a.reset = r64(ram, t + 120)
+        a.reset_val = ram[t + 128].to_u64()
+    }
+    let dsdt = if len >= 148 && r64(ram, t + 140) != 0 { r64(ram, t + 140) } else { r32(ram, t + 40) }
+    let n = table_len(ram, dsdt)
+    // Name (_S5_, Package { SLP_TYPa, SLP_TYPb, ... }): 08 "_S5_" 12 PkgLength NumElements then small integers
+    for i in 36..std.num.max(n, 60) - 24 {
+        let at = dsdt + i
+        if ram[at] != 0x5f || r32(ram, at) != 0x5f35535f || ram[at + 4] != 0x12 { continue }
+        let p = at + 5 + (ram[at + 5] >> 6).to_u64() + 2
+        let v: [u64; 2] = [0; 2]
+        for j in 0..2u64 {
+            let op = ram[p]
+            v[j] = if op == 10 { ram[p + 1].to_u64() } else if op == 1 { 1 } else { 0 }
+            p = p + (if op == 10 { 2 } else { 1 })
+        }
+        a.s5a = v[0]
+        a.s5b = v[1]
+        a.s5 = 1
+        break
+    }
+}
+
+fn madt(mut a: Acpi, ram: [u8], t: u64, len: u64) {
+    let i: u64 = 44
+    let n: u64 = 0
+    while i + 2 <= len {
+        let kind = ram[t + i]
+        let size = ram[t + i + 1].to_u64()
+        if size < 2 || i + size > len { break }
+        if kind == 0 && size >= 8 && ram[t + i + 4] & 1 != 0 || kind == 9 && size >= 16 && ram[t + i + 8] & 1 != 0 { n = n + 1 }
+        i = i + size
+    }
+    a.cpus = std.num.max(n, 1)
+}
+
+/// Switch the machine off (S5). Returns if that is impossible.
+fn power_off(a: Acpi) needs { Hw } {
+    if a.s5 == 0 || a.pm1a == 0 { return }
+    if a.smi != 0 && a.enable != 0 && Hw.port_in(a.pm1a, 2) & 1 == 0 {
+        Hw.port_out(a.smi, 1, a.enable)
+        for _ in 0..1_000_000u64 { if Hw.port_in(a.pm1a, 2) & 1 != 0 { break } }
+    }
+    Hw.port_out(a.pm1a, 2, Hw.port_in(a.pm1a, 2) & 0xc3ff | a.s5a << 10 | 0x2000)
+    if a.pm1b != 0 { Hw.port_out(a.pm1b, 2, Hw.port_in(a.pm1b, 2) & 0xc3ff | a.s5b << 10 | 0x2000) }
+}
+
+/// Reset through the ACPI register, or the chipset's reset control port that every PCI-era PC has.
+fn reboot(a: Acpi) needs { Hw } {
+    if a.reset != 0 && a.reset_space == 1 { Hw.port_out(a.reset, 1, a.reset_val) }
+    Hw.port_out(0xcf9, 1, 2)
+    Hw.port_out(0xcf9, 1, 6)
+}

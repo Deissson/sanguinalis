@@ -48,8 +48,8 @@ fn tty_flag(k: Kernel, i: u64, word: u64) -> u64 { r32(k.ttys[i].t, word * 4) }
 fn tty_put(mut k: Kernel, mut ram: [u8], i: u64, c: u8) -> bool needs { Hw } {
     let crlf = c == 10 && tty_flag(k, i, 1) & 3 == 3
     if i == 0 {
-        if crlf { Hw.putc(13) }
-        Hw.putc(c)
+        if crlf { putc(13) }
+        putc(c)
         return true
     }
     let t = k.ttys[i]

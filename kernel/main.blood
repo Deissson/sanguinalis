@@ -1,35 +1,90 @@
 /// Entry points called from boot.S.
 namespace kernel
 
+/// Returns the length of `ram` from here on.
 @c_fn("kboot", signal_safe: true)
-fn kboot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64, kroot: u64) needs { Asm } {
-    on_boot(mut k, mut ram, info, free_from, kroot)
+fn kboot(mut k: Kernel, mut ram: [u8], info: u64, koff: u64, kend: u64, kroot: u64) -> u64 needs { Asm } {
+    on_boot(mut k, mut ram, info, koff, kend, kroot)
 }
 
 // signal_safe entries may not open `provide` themselves.
-fn on_boot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64, kroot: u64) needs { Asm } {
+fn on_boot(mut k: Kernel, mut ram: [u8], info: u64, koff: u64, kend: u64, kroot: u64) -> u64 needs { Asm } {
     provide { Metal } {
-        try { boot(mut k, mut ram, info, free_from, kroot)? }
-        catch { Errno { e } => { puts(b"boot: error "); num(e, 10); puts(b"\n"); Hw.exit(98) } }
+        try { boot(mut k, mut ram, info, koff + 0x100000, kend, kroot)? }
+        catch { Errno { e } => { puts(b"boot: error "); num(e, 10); puts(b"\n"); stop(k, 98); 0 } }
     }
 }
 fn on_trap(mut k: Kernel, mut ram: [u8]) needs { Asm } { provide { Metal } { trap(mut k, mut ram) } }
 fn on_panic(vec: u32, pc: u64) needs { Asm } { provide { Metal } { panic(vec, pc) } }
 
-fn boot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64, kroot: u64) needs { Hw } fails { Errno } {
-    let b = boot_info(ram, info, free_from)?
-    puts(b"sanguinalis: ram ")
-    num(free_from, 16)
-    Hw.putc(45)
-    num(b.end, 16)
-    puts(b" ramfs ")
-    num(b.initrd_len, 16)
-    puts(b"\n")
-    add_region(mut k.f, free_from, b.end)
-    init_refs(mut k.f, mut ram, b.end)?
+/// End of the machine: QEMU's debug-exit port reports `code`; real hardware powers off.
+fn stop(k: Kernel, code: u64) needs { Hw } {
+    Hw.port_out(0xf4, 1, code)
+    power_off(k.acpi)
+    Hw.halt()
+}
+
+/// Give [a, e) to the allocator, minus the `n` pieces in `cut`.
+fn give_region(mut f: Frames, a: u64, e: u64, cut: [(u64, u64); 2], n: u64) {
+    if n == 0 { add_region(mut f, a, e); return }
+    let (x, y) = cut[n - 1]
+    if y <= a || x >= e { give_region(mut f, a, e, cut, n - 1); return }
+    if x > a { give_region(mut f, a, x & ADDR, cut, n - 1) }
+    if y < e { give_region(mut f, (y + 4095) & ADDR, e, cut, n - 1) }
+}
+
+/// Map RAM above the static 4 GiB of the direct map with 2 MiB pages, replacing the boot code's guess.
+fn map_high(mut k: Kernel, mut ram: [u8], b: Boot) fails { Errno } {
+    let l3 = r64(ram, k.kroot + 256 * 8) & ADDR
+    std.slice.fill(mut ram[l3 + 32..l3 + PAGE], 0u8)
+    for i in 0..b.n + 1 { // the last one is the boot image, which Limine may put up there too
+        let (at, end) = if i < b.n { (b.base[i], b.end[i]) } else { (b.initrd, b.initrd + b.initrd_len) }
+        let pa = std.num.max(at, 4 << 30) & 0xffff_ffff_ffe0_0000
+        while pa < end {
+            let l2 = r64(ram, l3 + (pa >> 30) * 8) & ADDR
+            if l2 == 0 {
+                l2 = frame(mut k.f, mut ram)?
+                wr(mut ram, l3 + (pa >> 30) * 8, l2 | P | W, 8)
+            }
+            wr(mut ram, l2 + (pa >> 21 & 511) * 8, pa | 0x80 | P | W | NX, 8)
+            pa = pa + (2 << 20)
+        }
+    }
+}
+
+fn boot(mut k: Kernel, mut ram: [u8], info: u64, kstart: u64, kend: u64, kroot: u64) -> u64 needs { Hw } fails { Errno } {
+    let b = boot_info(ram, info)?
+    let top: u64 = 0
+    for i in 0..b.n {
+        b.end[i] = std.num.min(b.end[i], 512 << 30)
+        top = std.num.max(top, b.end[i])
+        give_region(mut k.f, b.base[i], b.end[i], [(kstart, kend), (b.initrd, b.initrd + b.initrd_len)], 2)
+    }
+    let last = b.initrd.saturating_add(b.initrd_len)
+    if last > ram.len() { fail Errno { e: EFBIG } }
+    top = std.num.max(top, last)
     k.kroot = kroot
-    k.tsc0 = Hw.tsc()
+    init_refs(mut k.f, mut ram, top)?
+    map_high(mut k, mut ram, b)?
+    Hw.cr3(kroot)
+    k.fb = b.fb
+    k.acpi = acpi_scan(ram, b.rsdp)
     k.mhz = 1000
+    clock_init(mut k, mut ram)?
+    pci_scan(mut k, mut ram)?
+    puts(b"sanguinalis: ")
+    num(k.f.total / 256, 10)
+    puts(b" MiB free below ")
+    num(top, 16)
+    puts(b", ")
+    num(k.acpi.cpus, 10)
+    puts(b" cpu, tsc ")
+    num(k.mhz, 10)
+    puts(b" MHz, ")
+    puts(if k.x2apic != 0 { b"x2" } else { b"x-" })
+    puts(b"apic, ")
+    num(k.npci, 10)
+    puts(b" pci functions\n")
     k.rng = Hw.tsc() | 1
     k.args = bump(mut k.f, ARGS / PAGE)?
     k.scratch = frame(mut k.f, mut ram)?
@@ -44,12 +99,13 @@ fn boot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64, kroot: u64) nee
     k.procs[0].state = RUN
     // the command line is init's argv
     let argc: u64 = 1
-    let n = std.num.min(b.cmd_len, ARGS - 1)
-    for i in 0..n {
-        let c = ram[b.cmd + i]
-        if c == 32 { argc = argc + 1 }
-        ram[k.args + i] = if c == 32 { 0 } else { c }
+    let n: u64 = 0
+    if b.cmd != 0 && ram[b.cmd] != 0 {
+        while n < ARGS - 1 && ram[b.cmd + n] != 0 { ram[k.args + n] = ram[b.cmd + n]; n = n + 1 }
+    } else {
+        for c in b"/bin/sh /etc/rc" { ram[k.args + n] = c; n = n + 1 }
     }
+    for i in 0..n { if ram[k.args + i] == 32 { ram[k.args + i] = 0; argc = argc + 1 } }
     ram[k.args + n] = 0
     let e: u64 = 0
     while ram[k.args + e] != 0 { e = e + 1 }
@@ -59,6 +115,7 @@ fn boot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64, kroot: u64) nee
     let _ = fd_new(mut k, fi, 1, false)?
     let _ = fd_new(mut k, fi, 2, false)?
     exec(mut k, mut ram, node, n + 1, argc, 0)?
+    std.num.max(top, 4 << 30)
 }
 
 /// call *(%rsp); lea 16(%rsp),%rdi; push $0; mov $417,%eax; syscall; hlt
@@ -88,6 +145,9 @@ fn trap(mut k: Kernel, mut ram: [u8]) needs { Hw } {
             k.tf[RAX] = if fbsd || cf == 0 { v } else { 0u64.wrapping_sub(v) }
             if fbsd { k.tf[RFLAGS] = k.tf[RFLAGS] & 0xffff_fffe | cf }
         }
+    } else if vec >= IRQ_TIMER {
+        irq(mut k, mut ram, vec)
+        resched(mut k, mut ram)
     } else if vec == 14 && (k.tf[ERR] & 1 == 0 || k.tf[ERR] & 2 != 0) {
         // materialise a lazy page or break copy-on-write, else SIGSEGV
         try { let _ = user_pa(mut k.f, mut ram, k.procs[me(k)].root, Hw.cr2(), k.tf[ERR] & 2 != 0)? }
@@ -105,10 +165,11 @@ fn kpanic(vec: u32, pc: u64) needs { Asm } { on_panic(vec, pc) }
 fn panic(vec: u32, pc: u64) needs { Hw } {
     puts(b"panic ")
     num(vec.to_u64(), 16)
-    Hw.putc(32)
+    putc(32)
     num(pc, 16)
     puts(b"\n")
-    Hw.exit(99)
+    Hw.port_out(0xf4, 1, 99)
+    Hw.halt()
 }
 
 fn new_kernel() -> Kernel {
@@ -124,6 +185,8 @@ fn new_kernel() -> Kernel {
         nodes: [Node { kind: 0, parent: 0, base: 0, size: 0, cap: 0, len: 0, name: [0; 64] }; 256],
         ttys: [t; 5],
         f: no_frames(), cur: 0, pids: 0, kroot: 0, scratch: 0, args: 0, tramp: 0, rng: 0, devs: 0, stalled: 0, tsc0: 0, mhz: 1000,
+        x2apic: 0, lapic: 0, apicid: 0, irqs: 0, mmio: 0, acpi: no_acpi(), fb: Fb { pa: 0, w: 0, h: 0, pitch: 0 },
+        npci: 0, pci: [Pci { bdf: 0, id: 0, class: 0, cfg: 0, msi: 0, msix: 0 }; 40],
     }
 }
 
@@ -132,7 +195,7 @@ pub fn main() {
     provide { Asm } {
         let k = new_kernel()
         let ram: [u8; 8] = [0; 8]
-        kboot(mut k, mut ram, 0, 0, 0)
+        let _ = kboot(mut k, mut ram, 0, 0, 0, 0)
         ktrap(mut k, mut ram)
         kpanic(0, 0)
     }

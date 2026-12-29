@@ -4,7 +4,7 @@ set -eu
 . "$(dirname "$0")/env.sh"
 U=$R/build/user; B=$T/freebsd/bin; F=compat/freebsd
 mkdir -p "$K"
-set -- tmp= etc/motd="$R/rootfs/etc/motd" etc/rc="$R/rootfs/etc/rc" bin/sh="$U/sh" bin/abi="$U/abi"
+set -- tmp= etc/motd="$R/rootfs/etc/motd" etc/rc="$R/rootfs/etc/rc" bin/sh="$U/sh" bin/abi="$U/abi" bin/stress="$U/stress"
 for t in echo cat ls pwd uname wc kill mkdir rm mv cp sync sleep true false; do set -- "$@" "bin/$t=$U/box"; done
 if [ "${SANGUINALIS_COMPAT_FREEBSD:-0}" = 1 ]; then
 	set -- "$@" "etc/rc.freebsd=$R/rootfs/etc/rc.freebsd" "etc/rc.pipe=$R/rootfs/etc/rc.pipe" "etc/rc.dyn=$R/rootfs/etc/rc.dyn" "$F/usr/sbin/nologin=$B/nologin"

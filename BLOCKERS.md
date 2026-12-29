@@ -25,15 +25,15 @@ The IR rewriting depends on the exact 0.0.25 output. `scripts/setup.sh` pins tha
 - `exterrctl` (592) and Capsicum are ENOSYS. libc and the base tools carry on without them.
 - Private file mappings of a writable file see later writes until the page is touched (POSIX leaves this open).
 
-## Needed for real hardware
+## Hardware support gaps
 
-1. A boot path other than PVH: `qemu -kernel` loads it directly, but firmware needs a UEFI or Multiboot2 loader that fills the same start-info struct.
-2. UART initialisation, or a framebuffer console. The kernel assumes a ready 16550 at 0x3f8 and halts through QEMU's `isa-debug-exit`.
-3. Interrupts: a timer for preemption, and idle `hlt`. Today a program that never makes a system call cannot be stopped, and the kernel spins when every process is blocked.
-4. A calibrated TSC and a wall clock.
-5. More than 1 GiB of RAM (one page directory maps it today), PCI and a disk driver, SMEP/SMAP, and Meltdown/Spectre mitigations. None of these exist.
+1. **Nothing here has run on a physical machine.** Everything is checked in QEMU 8.2.2 with software emulation, without KVM.
+2. x2APIC mode is implemented but QEMU 8.2's software CPU does not offer it, so only the xAPIC path has run.
+3. One CPU runs. The other cores are counted from the MADT and left stopped.
+4. No Meltdown or Spectre mitigations: user processes share page tables with the kernel's map of all RAM, and Coffee Lake CPUs are affected by Meltdown. Do not run untrusted code. SMEP, SMAP, UMIP and W^X are on when the CPU has them.
+5. No wall clock: every clock counts from boot.
+6. A kernel panic is only visible on the serial console.
 
 ## Not verified
 
-- Only QEMU 8.2.2 with software emulation (`qemu64` and `max`) was used: no KVM and no physical machine.
-- Output was not compared side by side with a real FreeBSD system; expectations come from the 15.0 sources.
+- FreeBSD output was not compared side by side with a real FreeBSD system; expectations come from the 15.0 sources.

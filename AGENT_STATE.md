@@ -2,7 +2,7 @@
 
 ## Stage 3 (branch `sanguinalis-stage3`)
 
-Next step: milestone 3, a higher-half kernel with a full physical map, LAPIC timer preemption and MSI.
+Next step: milestone 4, virtio-blk, NVMe and USB mass storage, ext2 at `/data`, GPT disk image.
 
 Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
 
@@ -10,6 +10,7 @@ Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
 |---|---|---|---|---|---|---|---|---|---|
 | 1 native ABI and toolchain | 21512 | 184 | 131584 | 25320 | 29587 | 184 | 131584 | 33512 | `scripts/test.sh`, `scripts/all.sh`, `scripts/smoke.sh` pass |
 | 2 dynamic binaries, copy-on-write, terminals | 30411 | 184 | 213504 | 33512 | 45413 | 184 | 213504 | 49896 | `scripts/test.sh` 27 of 27 in both variants, `scripts/smoke.sh` 18 of 18 |
+| 3 preemption, >4 GiB memory, UEFI, ACPI, PCI | 38348 | 544 | 239424 | 50256 | 53392 | 544 | 239424 | 62544 | `scripts/test.sh` 26 of 26, `scripts/smoke.sh` 23 of 23: `stress` (8 children, 0 leaked frames) on PVH and UEFI, 128 MiB to 16 GiB |
 
 ## Stage 2 record
 

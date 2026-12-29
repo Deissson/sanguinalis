@@ -89,6 +89,15 @@ fn me(k: Kernel) -> u64 { k.procs[k.cur].lead }
     stalled: u64 // calls that blocked since anything last made progress
     tsc0: u64
     mhz: u64     // TSC ticks per microsecond
+    x2apic: u64  // 1: local APIC registers are MSRs, else at MMIO offset `lapic`
+    lapic: u64
+    apicid: u64
+    irqs: u64    // interrupts taken
+    mmio: u64    // next free offset in the MMIO window
+    acpi: Acpi
+    fb: Fb
+    npci: u64
+    pci: [Pci; 40]
 }
 const PATH: u64 = 3072
 const ARGS: u64 = 65536

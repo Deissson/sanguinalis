@@ -10,16 +10,32 @@ service Tap {
 }
 layer FakeHw(): Hw, Tap {
     let m: std.sync.Shared<std.sync.Mutex<Machine>> = std.sync.Shared.new_mutex<Machine>(Machine { out: [], input: [], fs: 0, cr3: 0, cr2: 0, code: 999 });
-    fn putc(c: u8) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.out.push(c) }) }
-    fn getc() -> i32 { std.sync.Shared.with_mutex<Machine, i32>(m, |mut s: Machine| { (s.input.remove(0) ?? 10u8).to_i32() }) }
-    fn exit(code: u8) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.code = code.to_u64() }) }
+    fn port_out(port: u64, n: u64, v: u64) {
+        let _ = n
+        std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| {
+            if port == 0x3f8 { s.out.push(v.to_u8()) }
+            if port == 0xf4 { s.code = v }
+        })
+    }
+    fn port_in(port: u64, n: u64) -> u64 {
+        let _ = n
+        std.sync.Shared.with_mutex<Machine, u64>(m, |mut s: Machine| {
+            if port == 0x3fd { return if s.input.len() != 0 { 0x21 } else { 0x20 } }
+            if port == 0x3f8 { (s.input.remove(0) ?? 10u8).to_u64() } else { 0xffff_ffff }
+        })
+    }
+    fn mmio_r(at: u64, n: u64) -> u64 { at & n & 0 }
+    fn mmio_w(at: u64, n: u64, v: u64) { let _ = at & n & v }
+    fn cpuid(leaf: u64, word: u64) -> u64 { leaf & word & 0 }
+    fn rdmsr(n: u64) -> u64 { let _ = n; std.sync.Shared.with_mutex<Machine, u64>(m, |mut s: Machine| { s.fs }) }
+    fn wrmsr(n: u64, v: u64) { if n == FSBASE { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.fs = v }) } }
+    fn sync(mut ram: [u8]) { let _ = ram.len() }
+    fn halt() { }
     fn cr3(pa: u64) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.cr3 = pa }) }
-    fn fsbase() -> u64 { std.sync.Shared.with_mutex<Machine, u64>(m, |mut s: Machine| { s.fs }) }
-    fn set_fsbase(v: u64) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.fs = v }) }
     fn fpu_save(mut area: [u8]) { area[0] = 1 }
     fn fpu_load(area: [u8]) { let _ = area[0] }
     fn tsc() -> u64 { 5_000_000_007 }
-    fn idle() { }
+    fn idle() -> u64 { IRQ_SPURIOUS }
     fn cr2() -> u64 { std.sync.Shared.with_mutex<Machine, u64>(m, |mut s: Machine| { s.cr2 }) }
     fn out() -> Vec<u8> { std.sync.Shared.with_mutex<Machine, Vec<u8>>(m, |mut s: Machine| { std.mem.take(mut s.out) }) }
     fn feed(d: [u8]) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.input = d.to_vec() }) }
@@ -30,7 +46,7 @@ layer FakeHw(): Hw, Tap {
 const IMG: u64 = 0x10000
 const TEXT: u64 = 0x200000
 const DATA: u64 = 0x202000
-const RAMSZ: u64 = 0x200000
+const RAMSZ: u64 = 0x280000
 
 /// ELF with one R-X page at TEXT and one RW page (8 file bytes, 0x1800 in memory) at DATA.
 fn t_elf(mut ram: Vec<u8>, at: u64, brand: u64) {
@@ -71,10 +87,11 @@ fn t_boot(brand: u64) -> Vec<u8> {
     for i in 0..cmd.len() { ram[0x300 + i] = cmd[i] }
     wr(mut ram, 0x408, RAMSZ, 8)
     wr(mut ram, 0x410, 1, 4)
+    wr(mut ram, 0x8800, 0x9003, 8) // the boot page tables: slot 256 is the direct map
     ram
 }
 
-fn t_up(mut k: Kernel, mut ram: Vec<u8>) needs { Hw } fails { Errno } { boot(mut k, mut ram, 0x100, 0x20000, 0x8000)? }
+fn t_up(mut k: Kernel, mut ram: Vec<u8>) needs { Hw } fails { Errno } { let _ = boot(mut k, mut ram, 0x100, 0, 0, 0x8000)? }
 
 /// Issue one syscall through the trap path in the calling process's ABI; Ok(rax) or Err(errno).
 fn t_sys(mut k: Kernel, mut ram: Vec<u8>, nr: u64, a: [u64; 6]) -> u64 needs { Hw } fails { Errno } {
@@ -187,4 +204,4 @@ test "load_elf survives corrupted headers" (seed: u64) {
 }
 
 // boot.S gives the Kernel value a fixed window; it must fit.
-test "kernel state fits its boot.S window" { assert std.mem.size_of<Kernel>() <= 0x18000 }
+test "kernel state fits its boot.S window" { assert std.mem.size_of<Kernel>() <= 0x28000 }

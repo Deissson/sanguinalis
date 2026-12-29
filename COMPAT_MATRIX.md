@@ -64,7 +64,7 @@ There are no native signal handlers: a signal ends the process or is ignored.
 | 165 | sysarch | Partial | AMD64_SET_FSBASE, AMD64_SET_TLSBASE |
 | 191, 192, 513 | pathconf, fpathconf, lpathconf | Stub | EINVAL |
 | 202 | __sysctl | Partial | ostype, osrelease, version, hostname, osreldate, machine, machine_arch, ncpu, pagesize |
-| 232 | clock_gettime | Stub | every clock returns uptime, taking the TSC as 1 GHz; `ls -l` dates are 1970 |
+| 232 | clock_gettime | Partial | every clock returns time since boot (calibrated TSC); `ls -l` dates are 1970 |
 | 326 | __getcwd | Implemented | |
 | 340, 341 | sigprocmask, sigsuspend | Implemented | signals 1–32 |
 | 416, 417 | sigaction, sigreturn | Partial | signals 1–32, `SA_SIGINFO` frames, EINTR or `SA_RESTART` |
@@ -103,7 +103,7 @@ ENOSYS seen while running the programs below (none stopped them): 97 socket, 133
 
 ## Limits
 
-One CPU, no interrupts, cooperative scheduling: a program that never makes a system call is never preempted. RAM must be at most about 1 GiB. 32 processes, 32 descriptors each, 128 open files, 256 file nodes, 57-byte names, 1 MiB stacks. `stdout` and `stderr` both go to the serial console.
+One CPU, 250 Hz preemption. RAM up to 512 GiB (tested to 16 GiB). 32 processes, 32 descriptors each, 128 open files, 256 file nodes, 57-byte names, 1 MiB stacks. `stdout` and `stderr` both go to the serial console.
 
 ## Programs run by `scripts/smoke.sh`
 

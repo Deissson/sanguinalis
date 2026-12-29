@@ -1,0 +1,81 @@
+/// Local APIC, the clock, and message-signalled interrupts. One CPU runs; the count in the MADT is only reported.
+namespace kernel
+
+const HZ: u64 = 250
+const IRQ_TIMER: u64 = 32
+const IRQ_MSI: u64 = 33
+const IRQ_SPURIOUS: u64 = 47
+
+/// Register `r` is the xAPIC byte offset; x2APIC has the same registers as MSRs.
+fn apic_w(k: Kernel, r: u64, v: u64) needs { Hw } {
+    if k.x2apic != 0 { Hw.wrmsr(0x800 + (r >> 4), v) } else { Hw.mmio_w(k.lapic + r, 4, v) }
+}
+fn apic_r(k: Kernel, r: u64) -> u64 needs { Hw } {
+    if k.x2apic != 0 { Hw.rdmsr(0x800 + (r >> 4)) } else { Hw.mmio_r(k.lapic + r, 4) }
+}
+
+/// Busy-wait on the ACPI timer (24 bits at 3.579545 MHz); false if it does not run.
+fn pm_wait(port: u64, ticks: u64) -> bool needs { Hw } {
+    let t0 = Hw.port_in(port, 4)
+    let idle: u64 = 0
+    let last = t0
+    while (last.wrapping_sub(t0)) & 0xff_ffff < ticks {
+        let t = Hw.port_in(port, 4)
+        if t == last { idle = idle + 1; if idle > 1_000_000 { return false } } else { idle = 0; last = t }
+    }
+    true
+}
+
+/// Mask the legacy interrupt controllers, enable the local APIC, and start its timer at HZ. The TSC and the APIC
+/// timer are both measured against the ACPI timer over 10 ms.
+fn clock_init(mut k: Kernel, mut ram: [u8]) needs { Hw } fails { Errno } {
+    Hw.port_out(0x21, 1, 0xff)
+    Hw.port_out(0xa1, 1, 0xff)
+    let base = Hw.rdmsr(0x1b)
+    if Hw.cpuid(1, 2) >> 21 & 1 != 0 {
+        Hw.wrmsr(0x1b, base | 0x800) // the two enable bits must be set in this order
+        Hw.wrmsr(0x1b, base | 0xc00)
+        k.x2apic = 1
+    } else {
+        Hw.wrmsr(0x1b, base | 0x800)
+        k.lapic = mmio_map(mut k, mut ram, base & ADDR, PAGE, 0)?
+    }
+    k.apicid = if k.x2apic != 0 { apic_r(k, 0x20) } else { apic_r(k, 0x20) >> 24 }
+    apic_w(k, 0xf0, 0x100 | IRQ_SPURIOUS)
+    apic_w(k, 0x80, 0)
+    apic_w(k, 0x3e0, 3) // divide by 16
+    apic_w(k, 0x320, 0x10000)
+    apic_w(k, 0x380, 0xffff_ffff)
+    let t0 = Hw.tsc()
+    let ok = k.acpi.pm_tmr != 0 && pm_wait(k.acpi.pm_tmr, 35795)
+    let left = apic_r(k, 0x390)
+    if ok { k.mhz = std.num.max((Hw.tsc() - t0) / 10_000, 1) }
+    let per = if ok { (0xffff_ffff - left) * 100 / HZ } else { 250_000 } // without a reference, assume a 1 GHz bus
+    k.tsc0 = Hw.tsc()
+    apic_w(k, 0x320, 0x20000 | IRQ_TIMER) // periodic
+    apic_w(k, 0x380, std.num.max(per, 100))
+}
+
+/// An interrupt arrived, from user mode or out of idle.
+fn irq(mut k: Kernel, mut ram: [u8], vec: u64) needs { Hw } {
+    if vec != IRQ_SPURIOUS { apic_w(k, 0xb0, 0) }
+    k.irqs = k.irqs + 1
+    k.stalled = 0
+    poll_devices(mut k, mut ram)
+}
+
+/// Map `len` bytes of device registers uncached (or with `bits` = PWT-style cache bits); returns their offset for
+/// Hw.mmio_*. Mappings are permanent and shared by every process.
+fn mmio_map(mut k: Kernel, mut ram: [u8], pa: u64, len: u64, bits: u64) -> u64 fails { Errno } {
+    let off = pa & 4095
+    let at = k.mmio
+    let n = (off + len + 4095) / PAGE
+    for i in 0..n {
+        let e = pte(mut k.f, mut ram, k.kroot, MMIO + at + i * PAGE, true)?
+        wr(mut ram, e, (pa & ADDR) + i * PAGE | P | W | NX | (if bits == 0 { 0x18 } else { bits }), 8)
+    }
+    k.mmio = at + (n + 1) * PAGE // one unmapped guard page
+    at + off
+}
+const MMIO: u64 = 0xffff_c000_0000_0000
+const DMAP: u64 = 0xffff_8000_0000_0000

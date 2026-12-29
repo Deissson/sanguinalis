@@ -130,12 +130,12 @@ fn exec(mut k: Kernel, mut ram: [u8], node: u64, len: u64, argc: u64, envc: u64)
     wr(mut k.procs[c].fpu, 0, 0x37f, 2) // x87 control word, then MXCSR
     wr(mut k.procs[c].fpu, 24, 0x1f80, 2)
     Hw.fpu_load(k.procs[c].fpu)
-    Hw.set_fsbase(0)
+    Hw.wrmsr(FSBASE, 0)
     std.slice.fill(mut k.tf, 0u64)
     k.tf[RDI] = sp
     k.tf[RSP] = sp - 8 // (sp & 15) == 8 at _start, as after a call
     k.tf[RIP] = entry
     k.tf[CS] = 0x23
     k.tf[SS] = 0x1b
-    k.tf[RFLAGS] = 2
+    k.tf[RFLAGS] = 0x202
 }

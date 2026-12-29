@@ -81,7 +81,7 @@ fn exit(mut k: Kernel, mut ram: [u8], status: u64) needs { Hw } {
         puts(b"init: status ")
         num(status, 10)
         puts(b"\n")
-        Hw.exit((status >> 8 | status & 127).to_u8())
+        stop(k, status >> 8 | status & 127)
     }
     for i in 0..NPROC { if i != c && k.procs[i].state != 0 && k.procs[i].lead == c { k.procs[i].state = 0 } }
     k.cur = c
@@ -104,7 +104,7 @@ fn exit(mut k: Kernel, mut ram: [u8], status: u64) needs { Hw } {
 fn save(mut k: Kernel) needs { Hw } {
     let c = k.cur
     k.procs[c].tf = k.tf
-    k.procs[c].fs = Hw.fsbase()
+    k.procs[c].fs = Hw.rdmsr(FSBASE)
     Hw.fpu_save(mut k.procs[c].fpu)
 }
 
@@ -114,12 +114,12 @@ fn resched(mut k: Kernel, mut ram: [u8]) needs { Hw } {
     save(mut k)
     let live: u64 = 0
     for i in 0..NPROC { if k.procs[i].state == RUN { live = live + 1 } }
-    if k.stalled >= live { k.stalled = 0; Hw.idle(); poll_devices(mut k, mut ram) }
+    if k.stalled >= live { k.stalled = 0; let v = Hw.idle(); irq(mut k, mut ram, v) }
     let n = (k.cur + 1) % NPROC
     while k.procs[n].state != RUN { n = (n + 1) % NPROC }
     k.cur = n
     k.tf = k.procs[n].tf
-    Hw.set_fsbase(k.procs[n].fs)
+    Hw.wrmsr(FSBASE, k.procs[n].fs)
     Hw.fpu_load(k.procs[n].fpu)
     Hw.cr3(k.procs[me(k)].root)
 }
@@ -127,7 +127,7 @@ fn resched(mut k: Kernel, mut ram: [u8]) needs { Hw } {
 /// Collect input that arrived without a system call asking for it.
 fn poll_devices(mut k: Kernel, mut ram: [u8]) needs { Hw } {
     for _ in 0..64u64 {
-        let c = Hw.getc()
+        let c = getc()
         if c < 0 { break }
         tty_input(mut k, mut ram, 0, c.to_u8())
     }

@@ -2,52 +2,80 @@
 namespace kernel
 
 service Hw {
-    fn putc(c: u8)
-    fn getc() -> i32
-    fn exit(code: u8)
+    // `n` is an access size in bytes; MMIO addresses are offsets into the window that mmio_map hands out
+    fn port_in(port: u64, n: u64) -> u64
+    fn port_out(port: u64, n: u64, v: u64)
+    fn mmio_r(at: u64, n: u64) -> u64
+    fn mmio_w(at: u64, n: u64, v: u64)
+    fn rdmsr(n: u64) -> u64
+    fn wrmsr(n: u64, v: u64)
+    // word 0..3: eax ebx ecx edx
+    fn cpuid(leaf: u64, word: u64) -> u64
     fn cr3(pa: u64)
-    fn fsbase() -> u64
-    fn set_fsbase(v: u64)
     fn fpu_save(mut area: [u8])
     fn fpu_load(area: [u8])
+    // a device may have read or written `ram`: do not move accesses across this
+    fn sync(mut ram: [u8])
     fn tsc() -> u64
     fn cr2() -> u64
-    fn idle()
+    // sleep until an interrupt and return its vector
+    fn idle() -> u64
+    fn halt()
 }
 
 extern service Asm {
-    fn putc(c: u8) = "hw_putc";
-    fn getc() -> i32 = "hw_getc";
-    fn exit(code: u8) = "hw_exit";
+    fn port_in(port: u64, n: u64) -> u64 = "hw_in";
+    fn port_out(port: u64, n: u64, v: u64) = "hw_out";
+    fn mmio_r(at: u64, n: u64) -> u64 = "hw_mmio_r";
+    fn mmio_w(at: u64, n: u64, v: u64) = "hw_mmio_w";
+    fn rdmsr(n: u64) -> u64 = "hw_rdmsr";
+    fn wrmsr(n: u64, v: u64) = "hw_wrmsr";
+    fn cpuid(leaf: u64, word: u64) -> u64 = "hw_cpuid";
     fn cr3(pa: u64) = "hw_cr3";
-    fn fsbase() -> u64 = "hw_fsbase";
-    fn set_fsbase(v: u64) = "hw_set_fsbase";
     fn fpu_save(@ptr mut area: [u8]) = "hw_fpu_save";
     fn fpu_load(@ptr area: [u8]) = "hw_fpu_load";
+    fn sync(@ptr mut ram: [u8]) = "hw_sync";
     fn tsc() -> u64 = "hw_tsc";
     fn cr2() -> u64 = "hw_cr2";
-    fn idle() = "hw_idle";
+    fn idle() -> u64 = "hw_idle";
+    fn halt() = "hw_halt";
 }
 
 /// The real machine: forwards to boot.S and compiles away.
 layer Metal: Hw needs { Asm } {
-    fn putc(c: u8) { Asm.putc(c) }
-    fn getc() -> i32 { Asm.getc() }
-    fn exit(code: u8) { Asm.exit(code) }
+    fn port_in(port: u64, n: u64) -> u64 { Asm.port_in(port, n) }
+    fn port_out(port: u64, n: u64, v: u64) { Asm.port_out(port, n, v) }
+    fn mmio_r(at: u64, n: u64) -> u64 { Asm.mmio_r(at, n) }
+    fn mmio_w(at: u64, n: u64, v: u64) { Asm.mmio_w(at, n, v) }
+    fn rdmsr(n: u64) -> u64 { Asm.rdmsr(n) }
+    fn wrmsr(n: u64, v: u64) { Asm.wrmsr(n, v) }
+    fn cpuid(leaf: u64, word: u64) -> u64 { Asm.cpuid(leaf, word) }
     fn cr3(pa: u64) { Asm.cr3(pa) }
-    fn fsbase() -> u64 { Asm.fsbase() }
-    fn set_fsbase(v: u64) { Asm.set_fsbase(v) }
     fn fpu_save(mut area: [u8]) { Asm.fpu_save(mut area) }
     fn fpu_load(area: [u8]) { Asm.fpu_load(area) }
+    fn sync(mut ram: [u8]) { Asm.sync(mut ram) }
     fn tsc() -> u64 { Asm.tsc() }
     fn cr2() -> u64 { Asm.cr2() }
-    fn idle() { Asm.idle() }
+    fn idle() -> u64 { Asm.idle() }
+    fn halt() { Asm.halt() }
 }
 
-fn puts(s: [u8]) needs { Hw } { for c in s { Hw.putc(c) } }
+// The debug console: a 16550 at 0x3f8, silently absent when its status register reads all ones.
+fn putc(c: u8) needs { Hw } {
+    while Hw.port_in(0x3fd, 1) & 0x20 == 0 { }
+    Hw.port_out(0x3f8, 1, c.to_u64())
+}
+/// -1 when no byte is waiting.
+fn getc() -> i32 needs { Hw } {
+    if Hw.port_in(0x3fd, 1) & 0x81 != 1 { return -1 }
+    Hw.port_in(0x3f8, 1).to_i32()
+}
+const FSBASE: u64 = 0xc000_0100
+
+fn puts(s: [u8]) needs { Hw } { for c in s { putc(c) } }
 
 fn num(v: u64, base: u64) needs { Hw } {
     if v >= base { num(v / base, base) }
     let d = (v % base).to_u8()
-    Hw.putc(if d < 10 { 48 + d } else { 87 + d })
+    putc(if d < 10 { 48 + d } else { 87 + d })
 }

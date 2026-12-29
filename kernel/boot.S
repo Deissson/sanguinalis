@@ -1,9 +1,17 @@
-/* Single-path x86_64 glue: PVH entry -> long mode -> kboot; trap/syscall save+restore; tiny port/MSR helpers.
- * No thread switch here: a switch is a trap-frame copy done in Blood (sched.blood). */
-#define KBASE 0xffffffffc0000000    /* kernel image window */
-#define RAM   0xffffffff80000000    /* the same first GiB again, handed to Blood as `mut ram: [u8]` */
-#define PHYS(x) ((x) - KBASE)
+/* x86_64 glue: two boot entries -> one page-table builder -> kboot; trap/syscall save+restore; tiny hardware helpers.
+ * No thread switch here: a switch is a trap-frame copy done in Blood (proc.blood).
+ *
+ * Virtual layout, shared by every process above the user half:
+ *   DMAP  all physical RAM, 2 MiB pages, RW NX. Handed to Blood as `mut ram: [u8]` (index = physical address)
+ *   MMIO  device registers, uncached, mapped on demand by mmio_map
+ *   KBASE the kernel image, 4 KiB pages, W^X */
+#define KBASE 0xffffffffc0000000
+#define DMAP  0xffff800000000000
+#define MMIO  0xffffc00000000000
+#define PHYS(x) ((x) - KBASE)       /* where QEMU's PVH loader puts it; Limine may load elsewhere: r12 = shift */
 #define TF_WORDS 22
+#define IRQ0 32                     /* vectors 32..47: timer, MSI, ..., 47 spurious */
+#define NVEC 48
 
 	.section .note.pvh, "a", @note
 	.long 4, 8, 18                  /* XEN_ELFNOTE_PHYS32_ENTRY */
@@ -13,73 +21,136 @@
 	.code32
 	.section .text.boot, "ax"
 	.globl start32
-start32:                                /* ebx = hvm_start_info */
-	/* 4 tables, zeroed by the ELF loader (bss): pml4, pdpt, pd, pt0 */
-	mov $PHYS(pt_pdpt) + 3, %eax
-	mov %eax, PHYS(kpml4)
-	mov %eax, PHYS(kpml4) + 511 * 8
-	mov $PHYS(pt_pd) + 3, %eax
-	mov %eax, PHYS(pt_pdpt)
-	mov %eax, PHYS(pt_pdpt) + 510 * 8
-	mov %eax, PHYS(pt_pdpt) + 511 * 8
-	xor %ecx, %ecx                  /* 1 GiB of 2M pages, RW NX */
-1:	mov %ecx, %eax
-	shl $21, %eax
-	or $0x83, %eax
-	mov %eax, PHYS(pt_pd)(, %ecx, 8)
-	movl $0x80000000, PHYS(pt_pd) + 4(, %ecx, 8)
-	inc %ecx
-	cmp $512, %ecx
+start32:                                /* PVH: ebx = hvm_start_info */
+	cld
+	mov $PHYS(_end), %esi           /* throw-away tables after the kernel: identity and KBASE -> first 1 GiB */
+	mov %esi, %edi
+	xor %eax, %eax
+	mov $2048, %ecx
+	rep stosl
+	lea 0x1003(%esi), %eax
+	mov %eax, (%esi)
+	mov %eax, 511 * 8(%esi)
+	lea 0x2003(%esi), %eax
+	mov %eax, 0x1000(%esi)
+	mov %eax, 0x1000 + 511 * 8(%esi)
+	mov $0x83, %eax
+1:	mov %eax, (%edi)
+	movl $0, 4(%edi)
+	add $8, %edi
+	add $0x200000, %eax
+	cmp $0x40000083, %eax
 	jne 1b
-	movl $PHYS(pt_low) + 3, PHYS(pt_pd)     /* first 2M: 4K pages, W^X */
-	movl $0, PHYS(pt_pd) + 4
-	xor %ecx, %ecx
-2:	mov %ecx, %eax
-	shl $12, %eax
-	mov $3, %esi                    /* data: RW NX */
-	mov $0x80000000, %edx
-	cmp $PHYS(_text), %eax
-	jb 3f
-	cmp $PHYS(_edata_ro), %eax
-	jae 3f
-	mov $1, %esi                    /* rodata: R NX */
-	cmp $PHYS(_etext), %eax
-	jae 3f
-	xor %edx, %edx                  /* text: R X */
-3:	or %esi, %eax
-	mov %eax, PHYS(pt_low)(, %ecx, 8)
-	mov %edx, PHYS(pt_low) + 4(, %ecx, 8)
-	inc %ecx
-	cmp $512, %ecx
-	jne 2b
-	mov $PHYS(kpml4), %eax
-	mov %eax, %cr3
-	mov %ebx, %ebp
-	xor %ecx, %ecx
-	mov $7, %eax
-	cpuid
-	and $1, %ebx                    /* FSGSBASE -> CR4 bit 16 */
-	shl $16, %ebx
-	or $0x620, %ebx                 /* PAE | OSFXSR | OSXMMEXCPT */
-	mov %ebx, %cr4
-	mov $0xc0000080, %ecx           /* EFER: SCE | LME | NXE */
-	mov $0x901, %eax
+	mov %esi, %cr3
+	mov $0x20, %eax                 /* PAE */
+	mov %eax, %cr4
+	mov $0xc0000080, %ecx           /* EFER: LME | NXE */
+	mov $0x900, %eax
 	xor %edx, %edx
 	wrmsr
 	mov $0x80010023, %eax           /* PG | WP | NE | MP | PE */
 	mov %eax, %cr0
 	lgdt PHYS(gdtr32)
-	ljmp $8, $PHYS(start64)
+	ljmp $8, $PHYS(1f)
 
 	.code64
-start64:
-	movabs $4f, %rax
+1:	mov %ebx, %r13d
+	xor %r12d, %r12d
+	movabs $common, %rax
 	jmp *%rax
-4:	lea kstack_top(%rip), %rsp
+
+	.globl start64
+start64:                                /* Limine protocol: long mode, our image mapped at KBASE */
+	cli
+	cld
+	mov req_addr + 40(%rip), %rax   /* executable address response */
+	mov 8(%rax), %r12               /* physical base - virtual base + KBASE */
+	sub 16(%rax), %r12
+	add $KBASE, %r12
+	lea requests - KBASE(%r12), %r13
+
+common:	lea kstack_top(%rip), %rsp
+	/* kpml4: [256] DMAP, [384] MMIO, [511] KBASE */
+	.macro link sym, to, slot
+	lea \sym - KBASE + 3(%r12), %rax
+	mov %rax, \to + (\slot) * 8(%rip)
+	.endm
+	link pdpt_dmap, kpml4, 256
+	link pdpt_mmio, kpml4, 384
+	link pdpt_k, kpml4, 511
+	link pd_k, pdpt_k, 511
+	link pt_k, pd_k, 0
+	link pd_dmap, pdpt_dmap, 0
+	link pd_dmap + 4096, pdpt_dmap, 1
+	link pd_dmap + 8192, pdpt_dmap, 2
+	link pd_dmap + 12288, pdpt_dmap, 3
+	mov $1, %r8d
+	shl $63, %r8                    /* NX */
+	lea 0x83(%r8), %rax             /* the first 4 GiB */
+	lea pd_dmap(%rip), %rdi
+	mov $2048, %ecx
+1:	stosq
+	add $0x200000, %rax
+	loop 1b
+	mov $512 << 30, %r14            /* with 1 GiB pages, all the rest too until map_high() knows the memory map */
+	mov $0x80000001, %eax
+	cpuid
+	bt $26, %edx
+	jnc 2f
+	mov $4 << 30, %rax
+	lea 0x83(%rax, %r8), %rax
+	lea pdpt_dmap + 32(%rip), %rdi
+	mov $508, %ecx
+1:	stosq
+	add $1 << 30, %rax
+	loop 1b
+2:	lea _text(%rip), %rsi           /* the image: text R-X, rodata R--, data RW- */
+	lea _end(%rip), %r9
+	lea _etext(%rip), %r10
+	lea _edata_ro(%rip), %r11
+	lea pt_k + 0x100 * 8(%rip), %rdi
+1:	lea 1 - KBASE(%rsi, %r12), %rax
+	cmp %r10, %rsi
+	jb 3f
+	or %r8, %rax
+	cmp %r11, %rsi
+	jb 3f
+	or $2, %rax
+3:	stosq
+	add $4096, %rsi
+	cmp %r9, %rsi
+	jb 1b
+	mov $0xc0000080, %ecx           /* EFER: SCE | LME | NXE */
+	mov $0x901, %eax
+	xor %edx, %edx
+	wrmsr
+	lea kpml4 - KBASE(%r12), %rax
+	mov %rax, %cr3
+	mov $0x80010023, %eax
+	mov %rax, %cr0
+	xor %ecx, %ecx
+	mov $7, %eax
+	cpuid
+	mov $0x620, %eax                /* CR4: PAE | OSFXSR | OSXMMEXCPT, and when present: */
+	.macro feat reg, bit, cr
+	bt $\bit, \reg
+	jnc 1f
+	or $1 << \cr, %eax
+1:
+	.endm
+	feat %ebx, 0, 16                /* FSGSBASE */
+	feat %ebx, 7, 20                /* SMEP */
+	feat %ebx, 20, 21               /* SMAP: user memory is only ever reached through DMAP */
+	feat %ecx, 2, 11                /* UMIP */
+	mov %rax, %cr4
 	lea gdt(%rip), %rdi
 	mov %rdi, gdtr32 + 2(%rip)
 	lgdt gdtr32(%rip)
-	mov $0x10, %eax
+	pushq $8
+	lea 1f(%rip), %rax
+	push %rax
+	lretq
+1:	mov $0x10, %eax
 	mov %eax, %ss
 	xor %eax, %eax
 	mov %eax, %ds
@@ -93,9 +164,9 @@ start64:
 	mov %ah, gdt + 0x28 + 7(%rip)
 	mov $0x28, %eax
 	ltr %ax
-	lea idt(%rip), %rdi             /* 32 exception gates */
+	lea idt(%rip), %rdi
 	lea vectors(%rip), %rax
-	mov $32, %ecx
+	mov $NVEC, %ecx
 5:	mov %ax, (%rdi)
 	movw $8, 2(%rdi)
 	movw $0x8e00, 4(%rdi)
@@ -107,6 +178,7 @@ start64:
 	add $16, %rax
 	dec %ecx
 	jnz 5b
+	movb $1, idt + 8 * 16 + 4(%rip) /* double fault runs on its own stack */
 	lidt idtr(%rip)
 	mov $0xc0000081, %ecx           /* STAR, LSTAR, SFMASK */
 	xor %eax, %eax
@@ -120,13 +192,17 @@ start64:
 	mov $0x47700, %eax              /* clear TF IF DF NT AC in the kernel */
 	xor %edx, %edx
 	wrmsr
-	lea kstate(%rip), %rdi          /* kboot(mut Kernel, mut ram, info, free_from, kroot) */
-	mov $RAM, %rsi
-	mov $1 << 30, %edx
-	mov %ebp, %ecx
-	mov $PHYS(_end), %r8d
-	mov $PHYS(kpml4), %r9d
+	lea kpml4 - KBASE(%r12), %rax   /* kboot(mut Kernel, mut ram, info, koff, kend, kroot) -> length of `ram` */
+	push %rax
+	push %rax
+	lea kstate(%rip), %rdi
+	movabs $DMAP, %rsi
+	mov %r14, %rdx
+	mov %r13, %rcx
+	mov %r12, %r8
+	lea _end - KBASE(%r12), %r9
 	call kboot
+	mov %rax, ramlen(%rip)
 
 /* Every return to user mode: pop kstate.tf, iretq. */
 trap_return:
@@ -162,7 +238,7 @@ syscall_entry:                          /* rcx = rip, r11 = rflags */
 	.balign 16
 vectors:                                /* user traps land on TSS.rsp0 = end of kstate.tf */
 	.set n, 0
-	.rept 32
+	.rept NVEC
 	.balign 16
 	.if !((n == 8) || (n >= 10 && n <= 14) || (n == 17) || (n == 21) || (n == 29) || (n == 30))
 	push $0
@@ -189,15 +265,27 @@ trap_common:
 	push %r13
 	push %r14
 	push %r15
-	testb $3, 18 * 8(%rsp)          /* trap from kernel mode is fatal */
+	testb $3, 18 * 8(%rsp)          /* trap from kernel mode is fatal... */
 	jz 1f
 	lea kstack_top(%rip), %rsp
 	lea kstate(%rip), %rdi
-	mov $RAM, %rsi
-	mov $1 << 30, %edx
+	movabs $DMAP, %rsi
+	mov ramlen(%rip), %rdx
 	call ktrap
 	jmp trap_return
-1:	mov 15 * 8(%rsp), %edi
+1:	cmpl $IRQ0, 15 * 8(%rsp)        /* ... unless it is an interrupt ending hw_idle */
+	jb 2f
+	andb $~2, 19 * 8 + 1(%rsp)      /* return with IF clear */
+	mov 15 * 8(%rsp), %rax
+	mov %rax, 14 * 8(%rsp)          /* rax = vector */
+	add $11 * 8, %rsp
+	pop %rsi
+	pop %rdx
+	pop %rcx
+	pop %rax
+	add $16, %rsp
+	iretq
+2:	mov 15 * 8(%rsp), %edi
 	mov 17 * 8(%rsp), %rsi
 	call kpanic
 
@@ -214,46 +302,96 @@ blood_trap:
 	.globl \name
 \name:
 	.endm
-fn hw_putc
-	mov $0x3fd, %edx
+fn hw_in                                /* (port, bytes) */
+	mov %edi, %edx
+	xor %eax, %eax
+	cmp $2, %esi
+	jb 1f
+	je 2f
+	in %dx, %eax
+	ret
 1:	in %dx, %al
-	test $0x20, %al
-	jz 1b
-	mov $0xf8, %dl
+	ret
+2:	in %dx, %ax
+	ret
+fn hw_out                               /* (port, bytes, value) */
+	mov %edx, %eax
+	mov %edi, %edx
+	cmp $2, %esi
+	jb 1f
+	je 2f
+	out %eax, %dx
+	ret
+1:	out %al, %dx
+	ret
+2:	out %ax, %dx
+	ret
+fn hw_mmio_r                            /* (offset in the MMIO window, bytes) */
+	movabs $MMIO, %rdx
+	add %rdx, %rdi
+	xor %eax, %eax
+	cmp $2, %esi
+	jb 1f
+	je 2f
+	cmp $4, %esi
+	ja 8f
+	mov (%rdi), %eax
+	ret
+1:	movb (%rdi), %al
+	ret
+2:	movw (%rdi), %ax
+	ret
+8:	mov (%rdi), %rax
+	ret
+fn hw_mmio_w                            /* (offset, bytes, value) */
+	movabs $MMIO, %rax
+	add %rax, %rdi
+	cmp $2, %esi
+	jb 1f
+	je 2f
+	cmp $4, %esi
+	ja 8f
+	mov %edx, (%rdi)
+	ret
+1:	mov %dl, (%rdi)
+	ret
+2:	mov %dx, (%rdi)
+	ret
+8:	mov %rdx, (%rdi)
+	ret
+fn hw_rdmsr
+	mov %edi, %ecx
+	rdmsr
+	shl $32, %rdx
+	or %rdx, %rax
+	ret
+fn hw_wrmsr
+	mov %edi, %ecx
+	mov %esi, %eax
+	mov %rsi, %rdx
+	shr $32, %rdx
+	wrmsr
+	ret
+fn hw_cpuid                             /* (leaf, word): eax ebx ecx edx of subleaf 0 */
+	push %rbx
 	mov %edi, %eax
-	out %al, %dx
+	xor %ecx, %ecx
+	cpuid
+	cmp $2, %esi
+	cmove %ecx, %eax
+	cmova %edx, %eax
+	cmp $1, %esi
+	cmove %ebx, %eax
+	pop %rbx
 	ret
-fn hw_getc                              /* -1 when no byte is waiting */
-	mov $0x3fd, %edx
-	in %dx, %al
-	test $1, %al
-	jz 1f
-	mov $0xf8, %dl
-	in %dx, %al
-	movzbl %al, %eax
+fn hw_sync                              /* compiler barrier: devices may have read or written `ram` */
 	ret
-1:	or $-1, %eax
-	ret
-fn hw_exit                              /* isa-debug-exit: status = code << 1 | 1 */
-	mov %edi, %eax
-	out %al, $0xf4
+fn hw_halt
+	cli
 1:	hlt
 	jmp 1b
 fn hw_cr3
 	mov %rdi, %cr3
-	ret
-fn hw_set_fsbase
-	mov %edi, %eax
-	mov %rdi, %rdx
-	shr $32, %rdx
-	mov $0xc0000100, %ecx
-	wrmsr
-	ret
-fn hw_fsbase
-	mov $0xc0000100, %ecx
-	rdmsr
-	shl $32, %rdx
-	or %rdx, %rax
 	ret
 fn hw_fpu_save
 	fxsave64 (%rdi)
@@ -264,8 +402,9 @@ fn hw_fpu_load
 fn hw_cr2
 	mov %cr2, %rax
 	ret
-fn hw_idle
-	pause
+fn hw_idle                              /* sleep until an interrupt; returns its vector */
+	sti
+	hlt
 	ret
 fn hw_tsc
 	rdtsc
@@ -312,24 +451,46 @@ gdt:	.quad 0, 0x00209a0000000000, 0x0000920000000000 /* null, kcode 0x08, kdata 
 	.quad 0x0000890000000067, 0xffffffff            /* tss 0x28 */
 gdtr32:	.word . - gdt - 1
 	.quad PHYS(gdt)
-idtr:	.word 32 * 16 - 1
+idtr:	.word NVEC * 16 - 1
 	.quad idt
 	.balign 8
 tss:	.long 0
 	.quad kstate + TF_WORDS * 8     /* rsp0 */
-	.skip 104 - 12 - 2
+	.skip 24
+	.quad idt + NVEC * 16 + 1024    /* ist1 */
+	.skip 104 - 12 - 24 - 8 - 2
 	.word 104
+	.balign 8                       /* Limine boot protocol, base revision 3; boot.blood reads the responses */
+	.globl limine_base
+limine_base: .quad 0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, 3
+	.macro request a, b
+	.quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b, \a, \b, 0, 0
+	.endm
+requests:
+	request 0x48dcf1cb8ad2b852, 0x63984e959a98244b  /* higher-half direct map */
+	request 0x67cf3d9d378a806f, 0xe304acdfc50c3c62  /* memory map */
+	request 0x9d5827dcd881dd75, 0xa3148604f6fab11b  /* framebuffer */
+	request 0x3e7e279702be32af, 0xca1c4f3bd1280cee  /* modules */
+	request 0xc5e77b6b397e7b43, 0x27637845accdcf3c  /* ACPI RSDP */
+	request 0x4b161536e598651e, 0xb390ad4a2f1f303a  /* command line */
+req_addr:
+	request 0x71ba76863cc55f63, 0xb2644a48c516a487  /* executable address */
 
 	.bss
 	.balign 4096
-	.globl kpml4
 kpml4:	.skip 4096
-pt_pdpt: .skip 4096
-pt_pd:	.skip 4096
-pt_low:	.skip 4096
-idt:	.skip 32 * 16
+pdpt_k:	.skip 4096
+pd_k:	.skip 4096
+pt_k:	.skip 4096
+pdpt_mmio: .skip 4096
+pdpt_dmap: .skip 4096
+pd_dmap: .skip 4 * 4096
+idt:	.skip NVEC * 16
+	.skip 1024                      /* double-fault stack */
 	.skip 32768
+	.balign 64
 kstack_top:
+ramlen:	.quad 0
 	.balign 64
 	.globl kstate
 kstate:	.skip 0x28000                   /* >= size_of<Kernel>, checked by a host test */

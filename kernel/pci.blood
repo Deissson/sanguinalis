@@ -1,0 +1,89 @@
+/// PCI Express: enumeration through ECAM (or the configuration ports without an MCFG table), and MSI/MSI-X.
+/// Firmware has already assigned every BAR.
+namespace kernel
+
+const NPCI: u64 = 40
+
+@derive(Copy) @repr(C) struct Pci {
+    bdf: u64   // bus << 8 | device << 3 | function
+    id: u64    // vendor | device << 16
+    class: u64 // class << 16 | subclass << 8 | interface
+    cfg: u64   // MMIO offset of the configuration space, 0 to use the ports
+    msi: u64   // capability offsets, 0 if absent
+    msix: u64
+}
+
+fn cfg_r(d: Pci, at: u64, n: u64) -> u64 needs { Hw } {
+    if d.cfg != 0 { return Hw.mmio_r(d.cfg + at, n) }
+    Hw.port_out(0xcf8, 4, 0x8000_0000 | d.bdf << 8 | at & 0xfc)
+    Hw.port_in(0xcfc + (at & 3), n)
+}
+fn cfg_w(d: Pci, at: u64, n: u64, v: u64) needs { Hw } {
+    if d.cfg != 0 { Hw.mmio_w(d.cfg + at, n, v); return }
+    Hw.port_out(0xcf8, 4, 0x8000_0000 | d.bdf << 8 | at & 0xfc)
+    Hw.port_out(0xcfc + (at & 3), n, v)
+}
+
+/// Fill `k.pci` with every function behind bus 0, following bridges.
+fn pci_scan(mut k: Kernel, mut ram: [u8]) needs { Hw } fails { Errno } {
+    let bus: [u64; 4] = [1, 0, 0, 0] // buses still to visit, as a bit set that only grows
+    for b in 0..256u64 {
+        if bus[b / 64] >> (b % 64) & 1 == 0 { continue }
+        let ecam = k.acpi.ecam != 0 && b >= k.acpi.bus0 && b <= k.acpi.bus1
+        let base = if ecam { mmio_map(mut k, mut ram, k.acpi.ecam + ((b - k.acpi.bus0) << 20), 1 << 20, 0)? } else { 0 }
+        for df in 0..256u64 {
+            let d = Pci { bdf: b << 8 | df, id: 0, class: 0, cfg: if ecam { base + (df << 12) } else { 0 }, msi: 0, msix: 0 }
+            if df & 7 != 0 { // functions 1..7 exist only on a multi-function device
+                let f0 = Pci { bdf: d.bdf & 0xfff8, cfg: if ecam { base + ((df & 0xf8) << 12) } else { 0 }, ..d }
+                if cfg_r(f0, 0, 2) == 0xffff || cfg_r(f0, 14, 1) & 0x80 == 0 { continue }
+            }
+            d.id = cfg_r(d, 0, 4)
+            if d.id & 0xffff == 0xffff { continue }
+            d.class = cfg_r(d, 8, 4) >> 8
+            if cfg_r(d, 14, 1) & 0x7f == 1 { let s = cfg_r(d, 0x19, 1); bus[s / 64] = bus[s / 64] | 1 << (s % 64) }
+            let c = if cfg_r(d, 6, 2) & 16 != 0 { cfg_r(d, 0x34, 1) & 0xfc } else { 0 }
+            for _ in 0..48u64 {
+                if c < 0x40 { break }
+                let w = cfg_r(d, c, 2)
+                if w & 255 == 5 { d.msi = c }
+                if w & 255 == 0x11 { d.msix = c }
+                c = w >> 8 & 0xfc
+            }
+            if k.npci < NPCI { k.pci[k.npci] = d; k.npci = k.npci + 1 }
+        }
+    }
+}
+
+/// Physical address behind memory BAR `n` (0 for none or an I/O BAR).
+fn bar(d: Pci, n: u64) -> u64 needs { Hw } {
+    let v = cfg_r(d, 16 + n * 4, 4)
+    if v & 1 != 0 { return 0 }
+    v & 0xffff_fff0 | (if v & 6 == 4 { cfg_r(d, 20 + n * 4, 4) << 32 } else { 0 })
+}
+
+/// Turn on memory decoding and bus mastering, and point the device's interrupt (one vector, shared by all
+/// devices) at this CPU. Without MSI the device still works: every timer tick polls it.
+fn pci_enable(mut k: Kernel, mut ram: [u8], d: Pci) needs { Hw } fails { Errno } {
+    cfg_w(d, 4, 2, cfg_r(d, 4, 2) | 0x406) // memory, master, no INTx
+    let addr = 0xfee0_0000 | (k.apicid & 255) << 12
+    if d.msix != 0 {
+        let ctl = cfg_r(d, d.msix + 2, 2)
+        let t = cfg_r(d, d.msix + 4, 4)
+        let n = (ctl & 0x7ff) + 1
+        let at = mmio_map(mut k, mut ram, bar(d, t & 7) + (t & 0xffff_fff8), n * 16, 0)?
+        for i in 0..n {
+            Hw.mmio_w(at + i * 16, 4, addr)
+            Hw.mmio_w(at + i * 16 + 4, 4, 0)
+            Hw.mmio_w(at + i * 16 + 8, 4, IRQ_MSI)
+            Hw.mmio_w(at + i * 16 + 12, 4, 0)
+        }
+        cfg_w(d, d.msix + 2, 2, ctl & 0x3fff | 0x8000)
+    } else if d.msi != 0 {
+        let ctl = cfg_r(d, d.msi + 2, 2)
+        let wide = ctl & 0x80 != 0
+        cfg_w(d, d.msi + 4, 4, addr)
+        if wide { cfg_w(d, d.msi + 8, 4, 0) }
+        cfg_w(d, d.msi + (if wide { 12 } else { 8 }), 2, IRQ_MSI)
+        cfg_w(d, d.msi + 2, 2, ctl & 0xff8e | 1) // one message
+    }
+}
