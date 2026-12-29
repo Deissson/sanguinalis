@@ -36,12 +36,10 @@ fn fbsd_sysctl(mut k: Kernel, mut ram: [u8], a: [u64; 6]) fails { Errno } {
     }
     let n = str.len()
     for i in 0..n { ram[s + i] = str[i] }
+    if mib == 0x5_0000_0006 { wr(mut ram, s, k.f.total * PAGE, 8); n = 8 } // hw.physmem
+    if mib == 0x21_0000_0001 { wr(mut ram, s, TRAMP, 8); n = 8 } // kern.usrstack
     if n == 0 { fail Errno { e: ENOENT } }
-    if a[2] != 0 {
-        if a[3] == 0 || uget(mut k, mut ram, a[3], 0)? < n { fail Errno { e: ENOMEM } }
-        give(mut k, mut ram, a[2], n)?
-    }
-    if a[3] != 0 { given(mut k, mut ram, a[3], n, 8)? }
+    fbsd_oldp(mut k, mut ram, a[2], a[3], n)?
 }
 
 fn fbsd_fcntl(mut k: Kernel, fd: u64, cmd: u64, arg: u64) -> u64 fails { Errno } {
@@ -65,6 +63,7 @@ fn fbsd_stat(mut ram: [u8], nd: Node, ino: u64, at: u64) {
     wr(mut ram, at + 8, ino + 2, 8)
     wr(mut ram, at + 16, 1, 8)
     wr(mut ram, at + 24, nd.kind << 12 | (if nd.kind == CHR { 0o666u64 } else { 0o755 }), 2)
+    if nd.kind == CHR { wr(mut ram, at + 40, RDEV + nd.base, 8) }
     for t in 0..4u64 { wr(mut ram, at + 48 + t * 16, nd.mtime, 8) }
     wr(mut ram, at + 112, if nd.kind == REG { nd.size } else { 0 }, 8)
     wr(mut ram, at + 120, (nd.size + 511) / 512, 8)
@@ -87,22 +86,11 @@ fn fbsd_dirent(mut ram: [u8], nd: Node, i: u64, at: u64) -> u64 {
 const MC: [u8; 15] = [10, 11, 12, 13, 9, 8, 14, 5, 4, 7, 6, 3, 2, 1, 0]
 const SIGFRAME: u64 = 976
 
-/// Push a `struct sigframe` and enter the handler through the trampoline page.
-fn fbsd_sendsig(mut k: Kernel, mut ram: [u8], i: u64, s: Sig) needs { Hw } fails { Errno } {
-    let c = k.cur
+/// The caller's registers as a ucontext_t at scratch + 16, inside an otherwise empty signal frame.
+fn fbsd_ucontext(k: Kernel, mut ram: [u8], mask: u64) needs { Hw } {
     let t = k.scratch
-    if k.procs[c].blk != 0 { // the signal interrupts a parked call: EINTR unless it may restart
-        k.procs[c].blk = 0
-        if s.flags & 2 == 0 || k.procs[c].wake != 0 {
-            k.tf[RIP] = k.tf[RIP] + 2
-            k.tf[RAX] = EINTR
-            k.tf[RFLAGS] = k.tf[RFLAGS] | 1
-            k.procs[c].wake = 0
-        }
-    }
     std.slice.fill(mut ram[t..t + SIGFRAME], 0u8)
-    wr(mut ram, t, s.h, 8)
-    wr(mut ram, t + 16, if k.procs[c].susp != 0 { k.procs[c].omask } else { k.procs[c].mask }, 8)
+    wr(mut ram, t + 16, mask, 8)
     for j in 0..15u64 { wr(mut ram, t + 40 + j * 8, k.tf[MC[j].to_u64()], 8) }
     for j in 0..5u64 { wr(mut ram, t + 192 + j * 8, k.tf[RIP + j], 8) }
     wr(mut ram, t + 232, 800, 8) // mc_len, XMM format, FPU-owned
@@ -110,6 +98,25 @@ fn fbsd_sendsig(mut k: Kernel, mut ram: [u8], i: u64, s: Sig) needs { Hw } fails
     wr(mut ram, t + 248, 0x20001, 8)
     Hw.fpu_save(mut ram[t + 256..t + 768])
     wr(mut ram, t + 768, Hw.rdmsr(FSBASE), 8)
+}
+
+/// Push a `struct sigframe` and enter the handler through the trampoline page.
+fn fbsd_sendsig(mut k: Kernel, mut ram: [u8], i: u64, s: Sig) needs { Hw } fails { Errno } {
+    let c = k.cur
+    let t = k.scratch
+    if k.procs[c].blk != 0 { // the signal interrupts a parked call: EINTR unless it may restart
+        k.procs[c].blk = 0
+        let w = k.procs[c].wst
+        if s.flags & 2 == 0 || k.procs[c].wake != 0 || w != 0 {
+            k.tf[RIP] = k.tf[RIP] + 2
+            k.tf[RAX] = if w == 2 { 0 } else { EINTR } // woken already: do not lose that
+            k.tf[RFLAGS] = k.tf[RFLAGS] & 0xffff_fffe | (if w == 2 { 0 } else { 1 })
+            k.procs[c].wake = 0
+            k.procs[c].wst = 0
+        }
+    }
+    fbsd_ucontext(k, mut ram, if k.procs[c].susp != 0 { k.procs[c].omask } else { k.procs[c].mask })
+    wr(mut ram, t, s.h, 8)
     wr(mut ram, t + 896, i + 1, 8)
     if k.tf[RSP] < 0x1000 || k.tf[RSP] >= UMAX { fail Errno { e: EFAULT } }
     let sp = (k.tf[RSP] - 128 - SIGFRAME) & 0xffff_ffff_ffff_fff0
@@ -230,6 +237,31 @@ const UNBLOCKABLE: u64 = 0xffff_ffff_fffe_feff
             Hw.wrmsr(FSBASE, v)
         }
         202 => fbsd_sysctl(mut k, mut ram, a)?,
+        570 => fbsd_sysctlbyname(mut k, mut ram, a)?,
+        431 => fbsd_thr_exit(mut k, mut ram, a[0])?,
+        421 => { // getcontext: resumes as if it returned 0
+            fbsd_ucontext(k, mut ram, k.procs[t].mask)
+            wr(mut ram, k.scratch + 40 + 6 * 8, 0, 8)
+            wr(mut ram, k.scratch + 208, k.tf[RFLAGS] & 0xffff_fffe, 8)
+            ucopy(mut k.f, mut ram, root, a[0], k.scratch + 16, 880, true)?
+        }
+        433 | 481 => { // thr_kill, thr_kill2
+            let i = fbsd_thread(k, a[if nr == 433 { 0u64 } else { 1 }])?
+            let sig = a[if nr == 433 { 1u64 } else { 2 }]
+            if sig > 32 { fail Errno { e: EINVAL } }
+            if sig != 0 && !ignored(k.procs[c], sig - 1) { k.procs[i].pend = k.procs[i].pend | 1 << (sig - 1) }
+        }
+        442 => { let ns = fbsd_umtx_time(mut k, mut ram, 16, a[0])?; fbsd_sleepq(mut k, k.procs[t].pid, ns)? } // thr_suspend
+        443 => { let i = fbsd_thread(k, a[0])?; let _ = fbsd_wake(mut k, k.procs[i].pid, 1) } // thr_wake; no word has an address that low
+        454 => fbsd_umtx(mut k, mut ram, a)?,
+        455 => fbsd_thr_new(mut k, mut ram, a[0])?,
+        464 | 466 | 488 => {} // names, priorities and affinity do not matter here
+        331 => { // sched_yield
+            k.tf[RAX] = 0
+            k.tf[RFLAGS] = k.tf[RFLAGS] & 0xffff_fffe
+            resched(mut k, mut ram)
+            fail Errno { e: JUSTRETURN }
+        }
         116 => if a[0] != 0 { let v = now(k) + k.epoch * 1_000_000_000; fbsd_put_time(mut k, mut ram, a[0], v, 1000)? },
         232 => { // clocks 4, 11 and 12 are monotonic, 5, 7 and 8 uptime
             let up = a[0] >= 4 && a[0] <= 8 || a[0] == 11 || a[0] == 12
@@ -258,7 +290,7 @@ const UNBLOCKABLE: u64 = 0xffff_ffff_fffe_feff
             wr(mut ram, k.scratch + 8, v, 8)
             give(mut k, mut ram, a[1], 16)?
         }
-        432 => given(mut k, mut ram, a[0], k.procs[t].pid, 8)?, // thr_self
+        432 => given(mut k, mut ram, a[0], k.procs[t].pid + TID, 8)?, // thr_self
         475 | 476 => { // pread, pwrite
             let fi = fd_file(k, a[0])?
             if k.nodes[k.files[fi].node].kind == FIFO { fail Errno { e: ESPIPE } }

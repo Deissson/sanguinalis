@@ -6,6 +6,7 @@ namespace kernel
 const FIXED: u64 = 1     // Node.flags: contiguous boot-image file
 const LOADED: u64 = 2  // directory entries of an ext2 directory are in the node table
 const DIRTY: u64 = 4   // some page has MOD set
+const GEM: u64 = 8     // a /dev/dri buffer object
 const MOD: u64 = 0x40  // leaf bit: newer than the disk
 const FMAX: u64 = 1 << 30 // largest file: one two-level tree
 

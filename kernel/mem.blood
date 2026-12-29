@@ -24,12 +24,14 @@ const UMAX: u64 = 0x7fff_ffff_f000
 const BLOCK: u64 = 0xffff
 
 const ENOENT: u64 = 2
+const EPERM: u64 = 1
 const ESRCH: u64 = 3
 const EINTR: u64 = 4
 const EIO: u64 = 5
 const ENOEXEC: u64 = 8
 const EBADF: u64 = 9
 const ECHILD: u64 = 10
+const EDEADLK: u64 = 11
 const ENOMEM: u64 = 12
 const EACCES: u64 = 13
 const EFAULT: u64 = 14

@@ -83,6 +83,8 @@ There are no native signal handlers: a signal ends the process or is ignored.
 | 551, 552 | fstat, fstatat | Partial | type, size, inode, modification time; owners 0, one link, mode always 755 |
 | 554 | getdirentries | Implemented | |
 | 563 | getrandom | Stub | xorshift seeded from the TSC. **Not cryptographic** |
+| 421 | getcontext | Implemented | |
+| 570 | __sysctlbyname | Partial | `kern.devname`, `hw.ncpu`, `kern.smp.cpus`, `hw.physmem`, `hw.realmem` |
 | 569 | copy_file_range | Stub | EINVAL: callers fall back to read/write |
 
 `uname(3)` works through `__sysctl`; `getcwd(3)` through `__getcwd`; FreeBSD 15 has no separate `uname` call.
@@ -99,7 +101,7 @@ ENOSYS seen while running the programs below (none stopped them): 592 exterrctl,
 | Thread-local storage | Implemented | libc sets it through `sysarch` |
 | x87/SSE state | Implemented | FXSAVE per process; AVX is not enabled |
 | Dynamic executables: `ET_DYN`, `PT_INTERP`, `AT_BASE`/`AT_PHDR`/`AT_ENTRY` | Implemented | the unmodified `ld-elf.so.1` and `libc.so.7` do the linking; load addresses are fixed (no ASLR) |
-| Threads (`thr_*`, `_umtx_op`) | ENOSYS | |
+| Threads: `thr_new`, `thr_exit`, `thr_self`, `thr_kill`, `thr_kill2`, `thr_suspend`, `thr_wake`, `_umtx_op`, `sched_yield` | Partial | the release's `libthr`: mutexes, condition variables, rwlocks, semaphores, barriers, TLS, time-outs. Not: robust mutexes of dead threads, priority protocols, process-shared `UMTX_OP_SHM`. Priorities, names and affinity are accepted and ignored |
 
 ## File system
 
@@ -110,6 +112,9 @@ ENOSYS seen while running the programs below (none stopped them): 592 exterrctl,
 | Terminals: line editing, echo, `^C`/`^\`/`^D`, raw mode; `/dev/tty`, `/dev/ptmx`, `/dev/pts/1`–`4` | Implemented |
 | `/dev/fb0`: `FBGET`, `mmap` with `MAP_SHARED` | Implemented |
 | `/dev/audio0`: 48 kHz stereo playback, mixing, recording of the mix, volume and routing | Implemented (native ABI; no OSS `/dev/dsp`) |
+| `/dev/dri/card0`, `renderD128`: `VERSION`, `GET_CAP`, `GEM_CLOSE`, PRIME import and export, `CREATE_DUMB`, `MAP_DUMB`, `DESTROY_DUMB`, `GETRESOURCES`, `GETCONNECTOR`, `GETENCODER`, `GETCRTC`, `SETCRTC`, `ADDFB`, `ADDFB2` (XR24, AR24, linear), `RMFB`, `PAGE_FLIP` with events, `DIRTYFB`, master | Implemented |
+| DRM: `GET_UNIQUE`, `GETPLANERESOURCES`, `OBJ_GETPROPERTIES`, `AUTH_MAGIC` | Stub: empty lists, everyone is trusted |
+| DRM: atomic mode setting, planes, cursors, gamma, `WAIT_VBLANK`, sync objects | refused (EINVAL, cursors ENXIO) |
 | `/dev/input0`: 8-byte events from USB HID and virtio-input | Implemented |
 | `/dev/console`, `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` (not cryptographic) | Implemented |
 | links, permissions, owners, setting times | ENOSYS or ignored |
@@ -126,4 +131,6 @@ One CPU, 250 Hz preemption. RAM up to 512 GiB (tested to 16 GiB). 32 processes, 
 | `/usr/bin/env`, `/bin/ls`, `/bin/sh`, `/bin/pwd`, `/bin/cat` (dynamic) | **untouched** 15.0 release binaries with the release's `ld-elf.so.1` and libraries | pass |
 | `echo`, `ls`, `cat`, `pwd`, `uname`, `sh` (static) | unmodified 15.0 sources linked with the official 15.0 `libc.a`; `sh` without line editing | pass: pipes, redirection, traps, subshells, background jobs |
 | `abi`, `dyn` | `tests/abi.c` (92 checks), `tests/dyn.c` (29 checks, dynamic) | 0 failed |
+| `thr` | `tests/thr.c`, pthreads on the release's `libthr` (444 checks) | 0 failed |
+| `gl` with Mesa 25.2.8 and libdrm 2.4.125 | unmodified sources, cross-built by `scripts/mesa.sh`; `tests/gl.c` | pass: EGL on GBM, OpenGL ES 3.1 with softpipe |
 | `sh`, `echo`, `cat`, … (native) | `user/bin`, built by `x86_64-unknown-sanguinalis-cc` | pass, in both kernels |

@@ -6,7 +6,7 @@ const POLLOUT: u64 = 4
 const POLLHUP: u64 = 16
 
 /// Which of POLLIN | POLLOUT | POLLHUP hold for open file `fi`.
-fn ready(k: Kernel, fi: u64) -> u64 {
+fn ready(k: Kernel, fi: u64) -> u64 needs { Hw } {
     let n = k.files[fi].node
     let nd = k.nodes[n]
     if nd.kind == FIFO {
@@ -18,6 +18,7 @@ fn ready(k: Kernel, fi: u64) -> u64 {
     if CONFIG_NET && nd.kind == SOCK { return sock_ready(k, nd.base) }
     if CONFIG_AUDIO && nd.kind == SND { return audio_ready(k, nd.base) }
     if nd.kind == CHR && nd.base == DEV_INPUT { return if k.input.r != k.input.w { POLLIN } else { 0 } }
+    if is_drm(nd) { return drm_ready(k, fi) }
     if nd.kind == CHR && nd.base >= DEV_PTM {
         let t = k.ttys[nd.base - DEV_PTM]
         let hup = t.used != 0 && !node_open(k, k.devs + DEV_TTY + nd.base - DEV_PTM)

@@ -46,6 +46,8 @@ const FREEBSD: u64 = 9
     mask: u64
     omask: u64 // sigsuspend: the mask to restore, valid while `susp` is set
     susp: u64
+    wst: u64   // FreeBSD threads: 1 sleeping on `wq`, 2 woken, 3 a leader that has exited
+    wq: u64
     lead: u64
     ppid: u64
     pgid: u64
@@ -113,6 +115,7 @@ fn me(k: Kernel) -> u64 { k.procs[k.cur].lead }
     audio: Audio
     hda: Hda
     scr: Screen
+    drm: Drm
     idle: u64    // ns spent waiting for interrupts
 }
 const PATH: u64 = 3072

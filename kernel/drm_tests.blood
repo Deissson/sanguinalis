@@ -1,0 +1,143 @@
+namespace kernel
+
+/// One DRM ioctl on `fd` with its argument structure at DATA, given as u32 words.
+fn t_drm(mut k: Kernel, mut ram: Vec<u8>, fd: u64, nr: u64, len: u64, w: [u64]) needs { Hw } fails { Errno } {
+    for i in 0..len / 4 {
+        let pa = user_pa(mut k.f, mut ram, k.procs[k.cur].root, DATA + i * 4, true)?
+        wr(mut ram, pa, if i < w.len() { w[i] } else { 0 }, 4)
+    }
+    ctl(mut k, mut ram, fd, 0xc000_6400 | len << 16 | nr, DATA)?
+}
+fn t_w(mut k: Kernel, mut ram: Vec<u8>, i: u64) -> u64 fails { Errno } { t_u64(mut k, mut ram, DATA + i * 4)? & 0xffff_ffff }
+
+fn t_card(mut k: Kernel, mut ram: Vec<u8>) needs { Hw } fails { Errno } {
+    t_up(mut k, mut ram)?
+    k.fb = Fb { pa: 0x4000_0000, w: 64, h: 32, pitch: 256 }
+    k.scr.at = 4096
+    k.scr.cells = frame(mut k.f, mut ram)?
+}
+fn t_dev(mut k: Kernel, mut ram: Vec<u8>, b: u64) -> u64 needs { Hw } fails { Errno } { let n = k.devs + b; drm_open(mut k, mut ram, n, 2)? }
+
+test "drm: buffers live as long as a handle, descriptor, framebuffer or mapping" {
+    if !CONFIG_DRM_KMS { return }
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(NATIVE)
+        t_card(mut k, mut ram)?
+        let a = t_dev(mut k, mut ram, DEV_CARD)?
+        let b = t_dev(mut k, mut ram, DEV_RENDER)?
+        let va = mmap(mut k, mut ram, [0, 0x2000, 3, 0x1002, std.u64.MAX, 0])? // the page tables the test needs, up front
+        let _ = user_pa(mut k.f, mut ram, k.procs[0].root, va, true)?
+        let used = k.f.used
+        t_drm(mut k, mut ram, a, 0xb2, 32, [32, 64, 32, 0])?
+        let h = t_w(mut k, mut ram, 4)?
+        assert t_w(mut k, mut ram, 5)? == 256 && t_w(mut k, mut ram, 6)? == 0x2000
+        t_drm(mut k, mut ram, a, 0xb3, 16, [h])?
+        let off = t_u64(mut k, mut ram, DATA + 8)?
+        assert (try mmap(mut k, mut ram, [va, 0x3000, 3, 0x11, a, off])) is .Err(Errno { e: 22 })
+        assert (try mmap(mut k, mut ram, [va, 0x2000, 3, 0x11, b, off])) is .Err(Errno { e: 2 })
+        let _ = mmap(mut k, mut ram, [va, 0x2000, 3, 0x11, a, off])?
+        t_put(mut k, mut ram, va + 0x1000, b"pixels!!")?
+        // to the render node's client by descriptor; the same buffer always gets the same handle
+        t_drm(mut k, mut ram, a, 0x2d, 12, [h, 2])?
+        let fd = t_w(mut k, mut ram, 2)?
+        t_drm(mut k, mut ram, b, 0x2e, 12, [0, 0, fd])?
+        let h2 = t_w(mut k, mut ram, 0)?
+        t_drm(mut k, mut ram, b, 0x2e, 12, [0, 0, fd])?
+        assert t_w(mut k, mut ram, 0)? == h2
+        t_drm(mut k, mut ram, a, 9, 8, [h])?
+        assert (try t_drm(mut k, mut ram, a, 9, 8, [h])) is .Err(Errno { e: 2 })
+        fd_close(mut k, mut ram, fd)?
+        mchange(mut k, mut ram, va, 0x2000, UNMAP, 0)?
+        assert k.f.used == used + 4 - 1 // two pages and two levels of table; the first test page went with the mapping
+        t_drm(mut k, mut ram, b, 0xb3, 16, [h2])?
+        let off2 = t_u64(mut k, mut ram, DATA + 8)?
+        let _ = mmap(mut k, mut ram, [va, 0x2000, 1, 0x11, b, off2])?
+        assert t_u64(mut k, mut ram, va + 0x1000)? == 0x2121736c_65786970
+        fd_close(mut k, mut ram, b)?
+        mchange(mut k, mut ram, va, 0x2000, UNMAP, 0)?
+        assert k.f.used == used - 1
+        assert (try t_drm(mut k, mut ram, a, 0x2e, 12, [0, 0, 0])) is .Err(Errno { e: 22 }) // not a buffer
+    }
+}
+
+test "drm: modes, page flips and who may set them" {
+    if !CONFIG_DRM_KMS || !CONFIG_FB_COMPOSITOR { return }
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(NATIVE)
+        t_card(mut k, mut ram)?
+        let a = t_dev(mut k, mut ram, DEV_CARD)?
+        let b = t_dev(mut k, mut ram, DEV_CARD)?
+        let r = t_dev(mut k, mut ram, DEV_RENDER)?
+        t_drm(mut k, mut ram, a, 0xa0, 64, [])?
+        assert t_w(mut k, mut ram, 9)? == 1 && t_w(mut k, mut ram, 10)? == 1 && t_w(mut k, mut ram, 11)? == 1
+        assert (try t_drm(mut k, mut ram, r, 0xa0, 64, [])) is .Err(Errno { e: 13 })
+        t_drm(mut k, mut ram, a, 0xa7, 80, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, CONN])?
+        assert t_w(mut k, mut ram, 8)? == 1 && t_w(mut k, mut ram, 15)? == 1
+        for i in 0..2u64 { // two buffers with a framebuffer each: XR24
+            t_drm(mut k, mut ram, a, 0xb2, 32, [32, 64, 32, 0])?
+            let h = t_w(mut k, mut ram, 4)?
+            assert (try t_drm(mut k, mut ram, a, 0xb8, 104, [0, 64, 33, 0x3432_5258, 0, h, 0, 0, 0, 256])) is .Err(Errno { e: 22 })
+            t_drm(mut k, mut ram, a, 0xb8, 104, [0, 64, 32, 0x3432_5258, 0, h, 0, 0, 0, 256])?
+            assert t_w(mut k, mut ram, 0)? == i + 1
+            t_drm(mut k, mut ram, a, 9, 8, [h])? // the framebuffer keeps the buffer
+        }
+        // the mode structure from GETCRTC goes back into SETCRTC
+        t_drm(mut k, mut ram, a, 0xa1, 104, [0, 0, 0, CRTC])?
+        assert t_w(mut k, mut ram, 10)? & 0xffff == 64
+        let set: [u64; 26] = [0; 26]
+        for i in 0..26u64 { set[i] = t_w(mut k, mut ram, i)? }
+        set[4] = 1
+        assert (try t_drm(mut k, mut ram, b, 0xa2, 104, set)) is .Err(Errno { e: 13 })
+        assert (try t_drm(mut k, mut ram, a, 0xb0, 24, [CRTC, 2, 1])) is .Err(Errno { e: 22 }) // nothing shown yet
+        t_drm(mut k, mut ram, a, 0xa2, 104, set)?
+        assert k.scr.off == 1 && k.drm.crtc == 1
+        t_drm(mut k, mut ram, a, 0xb0, 24, [CRTC, 2, 1, 0, 77])?
+        assert k.drm.crtc == 2
+        assert (try t_drm(mut k, mut ram, a, 0xb0, 24, [CRTC, 1, 1])) is .Err(Errno { e: 16 })
+        let fi = fd_file(k, a)?
+        assert ready(k, fi) == 0
+        k.tsc0 = k.tsc0.wrapping_sub(1 << 40) // some time later
+        assert ready(k, fi) == POLLIN && rw(mut k, mut ram, fi, DATA, 64, false)? == 32
+        assert t_w(mut k, mut ram, 0)? == 2 && t_w(mut k, mut ram, 2)? == 77 && t_w(mut k, mut ram, 7)? == CRTC && ready(k, fi) == 0
+        fd_close(mut k, mut ram, a)?
+        assert k.scr.off == 0 && k.drm.crtc == 0 && k.drm.master == 0
+        for i in 0..NDFB { assert k.drm.fb[i].node == 0 }
+        assert (try t_drm(mut k, mut ram, b, 0xa2, 104, set)) is .Err(Errno { e: 2 }) // may now, but the framebuffer is gone
+    }
+}
+
+test "drm: any request is safe and nothing outlives its file" (seed: u64) {
+    if !CONFIG_DRM_KMS { return }
+    let s = seed + 1
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(NATIVE)
+        t_card(mut k, mut ram)?
+        let nodes: u64 = 0
+        for i in 0..NNODE { if k.nodes[i].kind != 0 { nodes = nodes + 1 } }
+        let nrs: [u64; 24] = [0, 1, 2, 9, 9, 0xc, 0x1e, 0x1f, 0x2d, 0x2e, 0xa0, 0xa1, 0xa2, 0xa6, 0xa7, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb2, 0xb3, 0xb8, 0xb9]
+        let small: [u64; 16] = [0, 1, 2, 3, 4, 31, 32, 33, 64, 256, 8, 16, 0x3432_5258, 0xffff_ffff, 0x8000_0000, 4096]
+        for _ in 0..3u64 {
+            let fds: [u64; 3] = [t_dev(mut k, mut ram, DEV_CARD)?, t_dev(mut k, mut ram, DEV_CARD)?, t_dev(mut k, mut ram, DEV_RENDER)?]
+            for _ in 0..200u64 {
+                let w: [u64; 26] = [0; 26]
+                for i in 0..26u64 { w[i] = if t_pick(mut s, 3) == 0 { 0 } else { small[t_pick(mut s, 16)] } }
+                let nr = if t_pick(mut s, 10) == 0 { t_pick(mut s, 256) } else { nrs[t_pick(mut s, 24)] }
+                if nr == 0xb2 { w[0] = 1 + t_pick(mut s, 40); w[1] = 1 + t_pick(mut s, 80); w[2] = 32 }
+                if (nr == 0xa1 || nr == 0xa2) && t_pick(mut s, 2) == 0 {
+                    w = [0, 0, 0, CRTC, 1 + t_pick(mut s, 3), 0, 0, 0, 1, 0, 64, 0, 0, 32 << 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                }
+                let len = 4 * (1 + t_pick(mut s, 26))
+                let _ = try t_drm(mut k, mut ram, fds[t_pick(mut s, 3)], nr, len, w)
+                let _ = try mmap(mut k, mut ram, [0x7000_0000, 4096 * (1 + t_pick(mut s, 3)), 3, 0x11, fds[t_pick(mut s, 3)], t_pick(mut s, 6) << 32 | 4096 * t_pick(mut s, 3)])
+            }
+            for fd in 3..NFD { let _ = try fd_close(mut k, mut ram, fd) }
+            mchange(mut k, mut ram, 0x7000_0000, 0x3000, UNMAP, 0)?
+            let n: u64 = 0
+            for i in 0..NNODE { if k.nodes[i].kind != 0 { n = n + 1 } }
+            assert n == nodes && k.drm.crtc == 0 && k.drm.master == 0
+        }
+    }
+}

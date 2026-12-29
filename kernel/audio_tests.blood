@@ -20,6 +20,8 @@ test "audio: sources are mixed, scaled, clipped and routed" {
         assert t_sys(mut k, mut ram, 2, [a, DATA, 8, 0, 0, 0])? == 8
         assert t_sys(mut k, mut ram, 2, [b, DATA, 8, 0, 0, 0])? == 8
         k.audio.n[1].vol = 128
+        k.audio.n[0].go = 1
+        k.audio.n[1].go = 1
         audio_mix(mut k, mut ram, 8)
         assert r64(ram, k.audio.buf[0]) == 0x8000_7fff_e800_1800
         assert t_sys(mut k, mut ram, 1, [m, DATA + 64, 100, 0, 0, 0])? == 8
@@ -30,6 +32,8 @@ test "audio: sources are mixed, scaled, clipped and routed" {
         k.audio.vol = 128
         let _ = t_sys(mut k, mut ram, 2, [a, DATA, 8, 0, 0, 0])?
         let _ = t_sys(mut k, mut ram, 2, [b, DATA, 8, 0, 0, 0])?
+        k.audio.n[0].go = 1
+        k.audio.n[1].go = 1
         audio_mix(mut k, mut ram, 8)
         assert r64(ram, k.audio.buf[0]) == 0xc000_3fff_f800_0800
         let _ = t_sys(mut k, mut ram, 1, [m, DATA + 64, 100, 0, 0, 0])?
@@ -52,5 +56,27 @@ test "audio: a full source blocks, a closed one plays to its end" {
         assert k.audio.n[0].used == 2
         for _ in 0..40u64 { t_later(mut k, 10); audio_poll(mut k, mut ram) }
         assert k.audio.n[0].used == 0 && k.audio.on == 0 && k.audio.late == 0 && k.f.used - used < 8
+    }
+}
+
+test "audio: a source starts with enough samples in hand, or after a short wait" {
+    provide { FakeHw } {
+        let k = new_kernel()
+        let ram = t_boot(NATIVE)
+        t_up(mut k, mut ram)?
+        let a = t_open(mut k, mut ram, 1)?
+        let _ = t_sys(mut k, mut ram, 2, [a, DATA, 1000, 0, 0, 0])?
+        audio_poll(mut k, mut ram)
+        assert k.audio.on == 0 && k.audio.n[0].out.r == 0 // nothing is mixed that silence would have to follow
+        for _ in 0..15u64 { let _ = t_sys(mut k, mut ram, 2, [a, DATA, 1024, 0, 0, 0])? }
+        audio_poll(mut k, mut ram)
+        assert k.audio.on == 1 && k.audio.n[0].out.r == AHEAD
+        t_later(mut k, 200)
+        audio_poll(mut k, mut ram)
+        assert k.audio.n[0].go == 0 // ran dry
+        let _ = t_sys(mut k, mut ram, 2, [a, DATA, 1000, 0, 0, 0])?
+        t_later(mut k, 31)
+        audio_poll(mut k, mut ram)
+        assert k.audio.n[0].out.r == k.audio.n[0].out.w
     }
 }

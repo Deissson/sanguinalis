@@ -125,6 +125,7 @@ fn power(mut k: Kernel, mut ram: [u8], how: u64) needs { Hw } fails { Errno } {
     fs_sync(mut k, mut ram)?
     puts(if how == 1 { b"power off\n" } else { b"rebooting\n" })
     if how == 0 { reboot(k.acpi) } else { power_off(k.acpi) }
+    for _ in 0..2_000_000u64 { let _ = Hw.port_in(0xcf9, 1) } // it takes a moment: about a microsecond each
     fail Errno { e: EIO }
 }
 
@@ -149,6 +150,7 @@ fn open(mut k: Kernel, mut ram: [u8], at: u64, va: u64, fl: u64) -> u64 needs { 
     if kind == CHR {
         let b = k.nodes[n].base
         if CONFIG_FB_COMPOSITOR && b == DEV_FB { if k.scr.at == 0 { fail Errno { e: 6 } }; k.scr.off = 1 }
+        if is_drm(k.nodes[n]) { return drm_open(mut k, mut ram, n, fl)? }
         if CONFIG_AUDIO && b == DEV_AUDIO { return audio_open(mut k, mut ram, fl)? }
         if b == DEV_PTMX { return pty_new(mut k, mut ram, fl)? }
         if b == DEV_CTTY { n = k.devs + DEV_TTY + k.procs[me(k)].ctty }
@@ -210,7 +212,7 @@ fn mmap(mut k: Kernel, mut ram: [u8], a: [u64; 6]) -> u64 needs { Hw } fails { E
         k.procs[c].mtop = va + len
     } else if va >= TRAMP || len > TRAMP - va { fail Errno { e: EINVAL } }
     let bits = prot_bits(if fl & 0x2000 != 0 { 0 } else { a[2] })?
-    if fl & 0x3000 != 0 { // MAP_ANON | MAP_GUARD
+    if fl & 0x3400 != 0 { // MAP_ANON | MAP_GUARD | MAP_STACK
         remap(mut k.f, mut ram, root, va, va + len, RESERVE, bits)?
         if fl & 0x1001 == 0x1001 { // MAP_SHARED: allocated now, so that fork shares the same frames
             for i in 0..len / PAGE {
@@ -227,6 +229,11 @@ fn mmap(mut k: Kernel, mut ram: [u8], a: [u64; 6]) -> u64 needs { Hw } fails { E
             if fl & 1 == 0 { fail Errno { e: EINVAL } }
             remap(mut k.f, mut ram, root, va, va + len, RESERVE, bits)?
             fb_map(mut k, mut ram, root, va, len, a[5], bits)?
+            return va
+        }
+        if is_drm(nd) {
+            if fl & 1 == 0 { fail Errno { e: EINVAL } }
+            drm_map(mut k, mut ram, fi, va, len, a[5], bits)?
             return va
         }
         if nd.kind != REG || a[5] & 4095 != 0 || va & 4095 != 0 { fail Errno { e: EINVAL } }
@@ -307,6 +314,7 @@ fn ctl(mut k: Kernel, mut ram: [u8], fd: u64, op: u64, arg: u64) needs { Hw } fa
         wr(mut ram, k.scratch + 8, k.fb.pitch | 32 << 32, 8)
         give(mut k, mut ram, arg, 16)?
     }
+    else if is_drm(nd) { drm_ctl(mut k, mut ram, fi, op, arg)? }
     else if CONFIG_AUDIO && nd.kind == SND && (op == AUDIOGET || op == AUDIOSET) { audio_ctl(mut k, mut ram, nd.base, arg, op == AUDIOSET)? }
     else if nd.kind == CHR && nd.base >= DEV_TTY { tty_ctl(mut k, mut ram, nd.base % 8, op, arg, nd.base >= DEV_PTM)? }
     else { fail Errno { e: ENOTTY } }

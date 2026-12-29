@@ -7,6 +7,7 @@ const EV_BUTTON: u64 = 2 // code: 0 left, 1 right, 2 middle; x: 1 down, 0 up
 const EV_REL: u64 = 3    // x, y: movement
 const EV_ABS: u64 = 4    // x, y: position, 0..32767
 const EV_WHEEL: u64 = 5  // y: steps, positive away from the user
+const EV_SCREEN: u64 = 6 // x: 0 another program set a mode on /dev/dri, 1 the screen is /dev/fb0 again and needs repainting
 
 @derive(Copy) @repr(C) struct Input { r: u64, w: u64, ev: [u64; 256] }
 

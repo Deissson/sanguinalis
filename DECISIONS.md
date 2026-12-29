@@ -57,3 +57,10 @@ Each entry is the simplest reproducible option that met the goal; alternatives a
 50. **The desktop is one program**: compositor, dock, terminal, file manager and system monitor share one painter with dirty rectangles, about 30 KB. There is no window protocol yet, so other programs run inside the terminal or take the whole screen.
 51. **Spleen 8x16** (BSD-2-Clause) is the font of both the console and the desktop; `scripts/font.py` generates the kernel table and the C header from `assets/`.
 52. **GUI tests read the screen**, matching character cells with the font, and drive QEMU's USB tablet and keyboard. Every step waits for its result instead of sleeping.
+53. **`/dev/dri` speaks the common DRM ioctls**, so libdrm and Mesa need no patches, and native programs use the same calls (`user/include/drm.h`). It offers dumb buffers, PRIME, one connector and legacy mode setting; atomic requests are refused, which clients handle.
+54. **A buffer object is an unlinked file.** Pages, shared mappings and descriptors come from the page cache, and it lives until its last handle, framebuffer object, descriptor or mapping goes.
+55. **Scan-out is a copy** from system memory to the firmware framebuffer, so mode setting works on any machine. Page-flip events are paced at 60 Hz by the clock, not by a vertical blank, so tearing is possible.
+56. **Taking the screen** pauses its owner: the console, or the desktop, which is told by an `EV_SCREEN` event and repaints afterwards.
+57. **FreeBSD threads are table slots sharing a process.** Locks need no wait queues, because blocked calls are retried whenever something ran; only sleeping operations record an address. Thread ids start at 100000, clear of the values libthr's lock words reserve.
+58. **Mesa is a FreeBSD program here.** `scripts/mesa.sh` cross-builds it with the official FreeBSD headers and libraries: softpipe for now, and radeonsi with the ACO shader compiler, so LLVM is not needed. It travels on the data partition as `/data/mesa`.
+59. **An audio source starts once 80 ms are waiting**, or after 30 ms. Before, a program whose first write was mixed alone got 60 ms of silence behind it.

@@ -66,6 +66,7 @@ fn fork(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errno } {
     k.procs[n].lead = n
     k.procs[n].root = root
     k.procs[n].pend = 0
+    k.procs[n].wst = 0
     k.procs[n].tf[RAX] = 0
     k.procs[n].tf[RFLAGS] = k.tf[RFLAGS] & 0xffff_fffe
     for fd in k.procs[n].fds { if fd != 0 { k.files[fd.to_u64() - 1].refs = k.files[fd.to_u64() - 1].refs + 1 } }

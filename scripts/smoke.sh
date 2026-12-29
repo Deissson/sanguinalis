@@ -49,6 +49,7 @@ case_ freebsd dyn-env 0 'init: status 0' $F/usr/bin/env
 case_ freebsd dyn-ls 0 ' bin$~ dev$~ etc$~ tmp$~init: status 0' $F/bin/ls -la /
 case_ freebsd dyn-sh 5 '^/etc$~^dyn 42$~^PWD=/etc$~init: status 1280' $F/bin/sh /etc/rc.dyn
 case_ freebsd dyn 0 '^dyn: 29 checks, 0 failed$~init: status 0' $F/static/dyn
+case_ freebsd threads 0 '^thr: 444 checks, 0 failed$~init: status 0' $F/static/thr
 case_ freebsd native 5 "$NRC" /bin/sh /etc/rc
 case_ freebsd sh 5 "$FRC" $F/static/sh /etc/rc.freebsd
 CPU=max case_ freebsd sh-cpumax 5 "$FRC" $F/static/sh /etc/rc.freebsd
@@ -58,10 +59,12 @@ wait
 # whole-machine tests with their own scripts, side by side
 more=
 extra() { case ${only:-$1} in "$1") more="$more $O/$1.sum"; shift; "$@" >"${more##* }" 2>&1 & ;; esac; }
+extra audio python3 "$R/scripts/audio_test.py" # by itself: QEMU loses samples on a busy host
+wait
 extra disk "$R/scripts/disk_test.sh"
 extra input python3 "$R/scripts/input_test.py"
-extra audio python3 "$R/scripts/audio_test.py"
 extra gui python3 "$R/scripts/gui_test.py"
+extra drm python3 "$R/scripts/drm_test.py"
 extra net python3 "$R/scripts/net_test.py"
 wait
 { for n in $list; do cat "$O/$n.res"; done; [ -z "$more" ] || cat $more; } | tee "$O/summary.txt"

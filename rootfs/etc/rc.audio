@@ -1,5 +1,6 @@
 rec 400 > /tmp/a &
 rec 400 > /tmp/b &
+sleep 1 # both recorders are listening
 tone 440 700 &
 tone 660 700
 wait

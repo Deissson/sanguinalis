@@ -1,0 +1,391 @@
+/// /dev/dri: buffer objects, sharing between processes and mode setting with the Linux/FreeBSD DRM ioctl layouts,
+/// so libdrm and Mesa run unchanged. A buffer object is an unlinked file: its pages, its mappings and its PRIME
+/// descriptor are those of cache.blood. Scan-out copies the framebuffer object to the screen, whatever GPU it is.
+namespace kernel
+
+const NDRM: u64 = 8   // open device files
+const NBO: u64 = 128  // handles in each
+const NDFB: u64 = 16  // framebuffer objects
+@derive(Copy) @repr(C) struct DrmFb { node: u64, own: u64, w: u64, h: u64, pitch: u64, off: u64 } // free: node 0
+@repr(C) struct Drm {
+    fi: [u64; 8]   // open file + 1
+    due: [u64; 8]  // when the pending page flip completes, 0 for none
+    user: [u64; 8]
+    h: [u16; 1024] // node of each handle
+    fb: [DrmFb; 16]
+    master: u64    // slot + 1 that may set modes
+    crtc: u64      // framebuffer id on the screen
+    xy: u64
+    w: u64         // the mode the console uses
+    ht: u64
+}
+fn no_drm() -> Drm {
+    Drm { fi: [0; 8], due: [0; 8], user: [0; 8], h: [0; 1024], fb: [DrmFb { node: 0, own: 0, w: 0, h: 0, pitch: 0, off: 0 }; 16], master: 0, crtc: 0, xy: 0, w: 0, ht: 0 }
+}
+const DRM_MODES: [u64; 10] = [1280, 800, 1920, 1080, 1280, 720, 1024, 768, 800, 600]
+const REFRESH: u64 = 16_666_667 // ns; there is no vertical-blank interrupt, flips are paced by the clock
+
+fn is_drm(nd: Node) -> bool { CONFIG_DRM_KMS && nd.kind == CHR && (nd.base == DEV_CARD || nd.base == DEV_RENDER) }
+
+fn drm_open(mut k: Kernel, mut ram: [u8], node: u64, fl: u64) -> u64 fails { Errno } {
+    for s in 0..NDRM {
+        if k.drm.fi[s] != 0 { continue }
+        let fd = fd_open(mut k, node, fl)?
+        k.drm.fi[s] = fd_file(k, fd)? + 1
+        k.drm.due[s] = 0
+        if k.drm.master == 0 && k.nodes[node].base == DEV_CARD { k.drm.master = s + 1 }
+        return fd
+    }
+    fail Errno { e: EBUSY }
+}
+
+fn drm_slot(k: Kernel, fi: u64) -> u64 fails { Errno } {
+    for s in 0..NDRM { if k.drm.fi[s] == fi + 1 { return s } }
+    fail Errno { e: ENODEV }
+}
+
+/// Does a handle or framebuffer object keep buffer `n` alive?
+fn drm_holds(k: Kernel, n: u64) -> bool {
+    for i in 0..NDRM * NBO { if k.drm.h[i].to_u64() == n { return true } }
+    for i in 0..NDFB { if k.drm.fb[i].node == n { return true } }
+    false
+}
+
+/// Something stopped using buffer `n`.
+fn bo_put(mut k: Kernel, mut ram: [u8], n: u64) needs { Hw } { if n != 0 && !drm_holds(k, n) && !node_open(k, n) { file_free(mut k, mut ram, n) } }
+
+fn bo_handle(mut k: Kernel, s: u64, n: u64) -> u64 fails { Errno } {
+    let free: u64 = 0
+    for i in (s * NBO + 1)..(s + 1) * NBO { // handle 0 is invalid
+        if k.drm.h[i].to_u64() == n { return i % NBO }
+        if free == 0 && k.drm.h[i] == 0 { free = i }
+    }
+    if free == 0 { fail Errno { e: ENOMEM } }
+    k.drm.h[free] = n.to_u16()
+    free % NBO
+}
+
+fn bo_node(k: Kernel, s: u64, h: u64) -> u64 fails { Errno } {
+    let n = if h < NBO { k.drm.h[s * NBO + h].to_u64() } else { 0 }
+    if n == 0 { fail Errno { e: ENOENT } }
+    n
+}
+
+fn drm_close(mut k: Kernel, mut ram: [u8], s: u64) needs { Hw } {
+    k.drm.fi[s] = 0
+    for i in 1..NDFB { if k.drm.fb[i].node != 0 && k.drm.fb[i].own == s { fb_drop(mut k, mut ram, i) } }
+    for i in s * NBO..(s + 1) * NBO {
+        let n = k.drm.h[i].to_u64()
+        k.drm.h[i] = 0
+        bo_put(mut k, mut ram, n)
+    }
+    if k.drm.master == s + 1 { k.drm.master = 0 }
+}
+
+fn fb_drop(mut k: Kernel, mut ram: [u8], id: u64) needs { Hw } {
+    let n = k.drm.fb[id].node
+    k.drm.fb[id].node = 0
+    if k.drm.crtc == id { screen_back(mut k, mut ram) }
+    bo_put(mut k, mut ram, n)
+}
+
+/// Mode setting is over: the screen returns to the program that has /dev/fb0 open, or to the console.
+fn screen_back(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    if k.drm.crtc == 0 { return }
+    k.drm.crtc = 0
+    if k.fb.w != k.drm.w || k.fb.h != k.drm.ht { let w = k.drm.w; let h = k.drm.ht; bochs_mode(mut k, w, h, h) }
+    if node_open(k, k.devs + DEV_FB) { emit(mut k, EV_SCREEN, 0, 1, 0) } else { k.scr.off = 0; screen_show(k, ram) }
+}
+
+/// Copy the framebuffer object on the crtc to the screen.
+fn scanout(mut k: Kernel, mut ram: [u8]) needs { Hw } fails { Errno } {
+    let f = k.drm.fb[k.drm.crtc]
+    let x = k.drm.xy & 0xffff_ffff
+    let y0 = k.drm.xy >> 32
+    let w = std.num.min(k.fb.w, f.w.saturating_sub(x)) * 4
+    for y in 0..std.num.min(k.fb.h, f.h.saturating_sub(y0)) {
+        let from = f.off + (y + y0) * f.pitch + x * 4
+        let to = k.scr.at + y * k.fb.pitch
+        let i: u64 = 0
+        while i < w {
+            let pa = page_of(mut k, mut ram, f.node, from + i, false)?
+            let o = (from + i) & 4095
+            let m = std.num.min(w - i, PAGE - o)
+            let j: u64 = 0
+            while j + 8 <= m { Hw.mmio_w(to + i + j, 8, r64(ram, pa + o + j)); j = j + 8 }
+            if j < m { Hw.mmio_w(to + i + j, 4, r64(ram, pa + (o + j & 4088)) >> (o + j & 4) * 8 & 0xffff_ffff) }
+            i = i + m
+        }
+    }
+}
+
+/// Mode `i` the connector offers, 0 when there are no more. Real firmware framebuffers have exactly one.
+fn drm_mode(k: Kernel, i: u64) -> u64 {
+    if i == 0 { return k.drm.w | k.drm.ht << 32 }
+    if k.scr.regs == 0 { return 0 }
+    let left = i
+    for m in 0..DRM_MODES.len() / 2 {
+        let v = DRM_MODES[m * 2] | DRM_MODES[m * 2 + 1] << 32
+        if v == k.drm.w | k.drm.ht << 32 { continue }
+        left = left - 1
+        if left == 0 { return v }
+    }
+    0
+}
+
+/// struct drm_mode_modeinfo (68 bytes) for a mode, with made-up but consistent timings at 60 Hz.
+fn drm_modeinfo(mut ram: [u8], at: u64, m: u64, first: bool) {
+    let w = m & 0xffff
+    let h = m >> 32
+    std.slice.fill(mut ram[at..at + 68], 0u8)
+    wr(mut ram, at, (w + 160) * (h + 35) * 60 / 1000, 4)
+    wr(mut ram, at + 4, w | (w + 48) << 16 | (w + 80) << 32 | (w + 160) << 48, 8)
+    wr(mut ram, at + 14, h | (h + 3) << 16 | (h + 8) << 32 | (h + 35) << 48, 8)
+    wr(mut ram, at + 24, 60, 4)
+    wr(mut ram, at + 32, 0x40 | (if first { 8 } else { 0 }), 4) // driver mode, preferred
+    let n = at + 36 // the name, "1280x800"
+    for i in 0..2u64 {
+        let v = if i == 0 { w } else { h }
+        let d: u64 = 10000
+        while d != 0 { if v >= d { ram[n] = (48 + v / d % 10).to_u8(); n = n + 1 }; d = d / 10 }
+        if i == 0 { ram[n] = 120; n = n + 1 }
+    }
+}
+
+/// Store `v` (u32) at user `ptr` when the caller's count at `cnt` left room, then set the count to 1.
+fn drm_list(mut k: Kernel, mut ram: [u8], ptr: u64, cnt: u64, v: u64) fails { Errno } {
+    let room = r64(ram, cnt) & 0xffff_ffff
+    let to = r64(ram, ptr)
+    if room >= 1 && to != 0 { given(mut k, mut ram, to, v, 4)? }
+    wr(mut ram, cnt, 1, 4)
+}
+
+const DRM_NAME: [u8] = b"sanguinalis"
+const CRTC: u64 = 31
+const CONN: u64 = 32
+const ENC: u64 = 33
+
+fn drm_ctl(mut k: Kernel, mut ram: [u8], fi: u64, op: u64, arg: u64) needs { Hw } fails { Errno } {
+    let s = drm_slot(k, fi)?
+    let nr = op & 255
+    let len = op >> 16 & 0x1fff
+    if op >> 8 & 255 != 0x64 || len > 256 { fail Errno { e: ENOTTY } }
+    let render = k.nodes[k.files[fi].node].base == DEV_RENDER
+    // render nodes only take the calls that cannot disturb the screen: buffers, PRIME and queries
+    if render && nr != 0 && nr != 9 && nr != 0xc && nr != 0x2d && nr != 0x2e && !(nr >= 0xb2 && nr <= 0xb4) { fail Errno { e: EACCES } }
+    let p = k.scratch + 2048
+    std.slice.fill(mut ram[p..p + 256], 0u8)
+    ucopy(mut k.f, mut ram, k.procs[me(k)].root, arg, p, len, false)?
+    let w0 = r64(ram, p)
+    let lo = w0 & 0xffff_ffff
+    let hi = w0 >> 32
+    match nr {
+        0 => { // VERSION
+            wr(mut ram, p, 1, 4)
+            wr(mut ram, p + 4, 0, 8)
+            for i in 0..3u64 { // name, date, description
+                let n = if i == 1 { 0 } else { DRM_NAME.len() }
+                let room = std.num.min(r64(ram, p + 16 + i * 16), n)
+                let to = r64(ram, p + 24 + i * 16)
+                if to != 0 && room != 0 {
+                    for j in 0..room { ram[k.scratch + j] = DRM_NAME[j] }
+                    give(mut k, mut ram, to, room)?
+                }
+                wr(mut ram, p + 16 + i * 16, n, 8)
+            }
+        }
+        1 => wr(mut ram, p, 0, 8), // GET_UNIQUE: no bus id
+        2 => wr(mut ram, p, 1, 4), // GET_MAGIC, AUTH_MAGIC: every client is trusted
+        0x11 => { }
+        9 | 0xb4 => { // GEM_CLOSE, DESTROY_DUMB
+            let n = bo_node(k, s, lo)?
+            k.drm.h[s * NBO + lo] = 0
+            bo_put(mut k, mut ram, n)
+        }
+        0xc => { // GET_CAP: dumb buffers, depth, PRIME, monotonic time stamps, cursor size, crtc id in flip events
+            let v: u64 = match w0 { 1 | 6 | 0x12 => 1, 3 => 24, 5 => 3, 8 | 9 => 64, 2 | 4 | 7 | 0x10 | 0x11 | 0x13 | 0x14 => 0, _ => fail Errno { e: EINVAL } }
+            wr(mut ram, p + 8, v, 8)
+        }
+        0x1e => { if k.drm.master != 0 && k.drm.master != s + 1 { fail Errno { e: EBUSY } }; k.drm.master = s + 1 }
+        0x1f => { if k.drm.master != s + 1 { fail Errno { e: EINVAL } }; k.drm.master = 0 }
+        0x2d => { // PRIME_HANDLE_TO_FD
+            let n = bo_node(k, s, lo)?
+            let fd = fd_open(mut k, n, (if hi & 2 != 0 { 2 } else { 0 }) | (if hi & 0x80000 != 0 { 0x100000 } else { 0 }))?
+            wr(mut ram, p + 8, fd, 4)
+        }
+        0x2e => { // PRIME_FD_TO_HANDLE
+            let n = k.files[fd_file(k, r64(ram, p + 8) & 0xffff_ffff)?].node
+            if !drm_bo(k, n) { fail Errno { e: EINVAL } }
+            wr(mut ram, p, bo_handle(mut k, s, n)?, 4)
+        }
+        0xb2 => { // CREATE_DUMB
+            let w = hi
+            let bpp = r64(ram, p + 8) & 0xffff_ffff
+            if w == 0 || lo == 0 || w > 16384 || lo > 16384 || bpp != 32 && bpp != 16 && bpp != 8 { fail Errno { e: EINVAL } }
+            let pitch = (w * bpp / 8 + 63) & 0xffff_ffc0
+            let size = (pitch * lo + 4095) & ADDR
+            if size > FMAX { fail Errno { e: EINVAL } }
+            let n = node_new(mut k, mut ram, NONE, NONE, b"", REG, 0, size)?
+            k.nodes[n].flags = GEM
+            let h = try { bo_handle(mut k, s, n)? } catch { Errno { e } => { k.nodes[n].kind = 0; fail Errno { e } } }
+            wr(mut ram, p + 16, h | pitch << 32, 8)
+            wr(mut ram, p + 24, size, 8)
+        }
+        0xb3 => { let _ = bo_node(k, s, lo)?; wr(mut ram, p + 8, lo << 32, 8) } // MAP_DUMB: the offset names the handle
+        _ => drm_kms(mut k, mut ram, s, nr, p)?,
+    }
+    if op >> 30 & 1 != 0 { ucopy(mut k.f, mut ram, k.procs[me(k)].root, arg, p, len, true)? }
+}
+
+fn drm_bo(k: Kernel, n: u64) -> bool { k.nodes[n].kind == REG && k.nodes[n].flags & GEM != 0 }
+
+fn drm_kms(mut k: Kernel, mut ram: [u8], s: u64, nr: u64, p: u64) needs { Hw } fails { Errno } {
+    if !CONFIG_FB_COMPOSITOR || k.scr.at == 0 { fail Errno { e: ENODEV } }
+    if k.drm.crtc == 0 { k.drm.w = k.fb.w; k.drm.ht = k.fb.h }
+    let w0 = r64(ram, p)
+    let lo = w0 & 0xffff_ffff
+    match nr {
+        0xa0 => { // GETRESOURCES: one crtc, connector and encoder
+            wr(mut ram, p + 32, 0, 4)
+            drm_list(mut k, mut ram, p + 8, p + 36, CRTC)?
+            drm_list(mut k, mut ram, p + 16, p + 40, CONN)?
+            drm_list(mut k, mut ram, p + 24, p + 44, ENC)?
+            for i in 0..4u64 { wr(mut ram, p + 48 + i * 4, if i % 2 == 0 { 1 } else { 16384 }, 4) }
+        }
+        0xa1 | 0xa2 => { // GETCRTC, SETCRTC
+            if r64(ram, p + 12) & 0xffff_ffff != CRTC { fail Errno { e: ENOENT } }
+            if nr == 0xa1 {
+                wr(mut ram, p + 16, k.drm.crtc, 4)
+                wr(mut ram, p + 20, k.drm.xy, 8)
+                wr(mut ram, p + 28, 0, 4)
+                wr(mut ram, p + 32, 1, 4)
+                let m = k.fb.w | k.fb.h << 32
+                drm_modeinfo(mut ram, p + 36, m, m == k.drm.w | k.drm.ht << 32)
+                return
+            }
+            drm_master(mut k, s)?
+            let id = r64(ram, p + 16) & 0xffff_ffff
+            if r64(ram, p + 32) & 0xffff_ffff == 0 || id == 0 { screen_back(mut k, mut ram); return }
+            let m = r64(ram, p + 40) & 0xffff | (r64(ram, p + 50) & 0xffff) << 32
+            let i: u64 = 0
+            while drm_mode(k, i) != 0 && drm_mode(k, i) != m { i = i + 1 }
+            let f = drm_fb(k, id)?
+            let xy = r64(ram, p + 20)
+            if drm_mode(k, i) == 0 || (xy & 0xffff_ffff) + (m & 0xffff) > f.w || (xy >> 32) + (m >> 32) > f.h { fail Errno { e: EINVAL } }
+            if k.fb.w != m & 0xffff || k.fb.h != m >> 32 { bochs_mode(mut k, m & 0xffff, m >> 32, m >> 32) }
+            if k.drm.crtc == 0 && node_open(k, k.devs + DEV_FB) { emit(mut k, EV_SCREEN, 0, 0, 0) }
+            k.scr.off = 1
+            k.drm.crtc = id
+            k.drm.xy = xy
+            scanout(mut k, mut ram)?
+        }
+        0xa3 | 0xbb => fail Errno { e: 6 }, // CURSOR: none, clients draw their own
+        0xa6 => { if lo != ENC { fail Errno { e: ENOENT } }; wr(mut ram, p + 4, 0, 4); wr(mut ram, p + 8, CRTC | 1 << 32, 8); wr(mut ram, p + 16, 0, 4) }
+        0xa7 => { // GETCONNECTOR
+            if r64(ram, p + 48) & 0xffff_ffff != CONN { fail Errno { e: ENOENT } }
+            let room = r64(ram, p + 32) & 0xffff_ffff
+            let to = r64(ram, p + 8)
+            let n: u64 = 0
+            while drm_mode(k, n) != 0 { n = n + 1 }
+            if to != 0 && room >= n {
+                for i in 0..n {
+                    drm_modeinfo(mut ram, k.scratch, drm_mode(k, i), i == 0)
+                    give(mut k, mut ram, to + i * 68, 68)?
+                }
+            }
+            wr(mut ram, p + 32, n, 8) // no properties
+            drm_list(mut k, mut ram, p, p + 40, ENC)?
+            wr(mut ram, p + 44, ENC, 4)
+            wr(mut ram, p + 48, CONN, 4)
+            wr(mut ram, p + 52, 15, 4) // virtual
+            wr(mut ram, p + 56, 1, 4)
+            wr(mut ram, p + 60, 1, 4) // connected
+            wr(mut ram, p + 64, k.drm.w * 254 / 960, 4) // as if 96 dots per inch
+            wr(mut ram, p + 68, k.drm.ht * 254 / 960, 4)
+            wr(mut ram, p + 72, 1, 4)
+        }
+        0xae => { // ADDFB: id, width, height, pitch, bpp, depth, handle
+            if r64(ram, p + 16) & 0xffff_ffff != 32 { fail Errno { e: EINVAL } }
+            let id = fb_add(mut k, s, r64(ram, p + 4), r64(ram, p + 24) & 0xffff_ffff, r64(ram, p + 12) & 0xffff_ffff, 0)?
+            wr(mut ram, p, id, 4)
+        }
+        0xb8 => { // ADDFB2: id, width, height, format, flags, handles[4], pitches[4], offsets[4], modifiers[4]
+            let fmt = r64(ram, p + 12) & 0xffff_ffff
+            if fmt != 0x3432_5258 && fmt != 0x3432_5241 || r64(ram, p + 24) & 0xffff_ffff != 0 { fail Errno { e: EINVAL } } // XR24, AR24
+            if r64(ram, p + 16) & 2 != 0 && r64(ram, p + 72) != 0 { fail Errno { e: EINVAL } } // linear only
+            let id = fb_add(mut k, s, r64(ram, p + 4), r64(ram, p + 20) & 0xffff_ffff, r64(ram, p + 36) & 0xffff_ffff, r64(ram, p + 52) & 0xffff_ffff)?
+            wr(mut ram, p, id, 4)
+        }
+        0xaf | 0xd0 => { // RMFB, CLOSEFB
+            let f = drm_fb(k, lo)?
+            if f.own != s { fail Errno { e: ENOENT } }
+            fb_drop(mut k, mut ram, lo)
+        }
+        0xb0 => { // PAGE_FLIP
+            drm_master(mut k, s)?
+            let id = w0 >> 32
+            let f = drm_fb(k, id)?
+            let flags = r64(ram, p + 8) & 0xffff_ffff
+            if lo != CRTC { fail Errno { e: ENOENT } }
+            if k.drm.crtc == 0 || flags & 0xffff_fffe != 0 || (k.drm.xy & 0xffff_ffff) + k.fb.w > f.w || (k.drm.xy >> 32) + k.fb.h > f.h { fail Errno { e: EINVAL } }
+            if k.drm.due[s] != 0 { fail Errno { e: EBUSY } }
+            k.drm.crtc = id
+            scanout(mut k, mut ram)?
+            if flags & 1 != 0 { k.drm.due[s] = (now(k) / REFRESH + 1) * REFRESH; k.drm.user[s] = r64(ram, p + 16) }
+        }
+        0xb1 => { let _ = drm_fb(k, lo)?; if k.drm.crtc == lo { scanout(mut k, mut ram)? } } // DIRTYFB
+        0xb5 => wr(mut ram, p + 8, 0, 4), // GETPLANERESOURCES: universal planes are not offered
+        0xb9 => wr(mut ram, p + 16, 0, 4), // OBJ_GETPROPERTIES
+        _ => fail Errno { e: EINVAL },
+    }
+}
+
+fn drm_master(mut k: Kernel, s: u64) fails { Errno } {
+    if k.drm.master == 0 { k.drm.master = s + 1 }
+    if k.drm.master != s + 1 { fail Errno { e: EACCES } }
+}
+
+fn drm_fb(k: Kernel, id: u64) -> DrmFb fails { Errno } {
+    if id == 0 || id >= NDFB || k.drm.fb[id].node == 0 { fail Errno { e: ENOENT } }
+    k.drm.fb[id]
+}
+
+fn fb_add(mut k: Kernel, s: u64, wh: u64, h: u64, pitch: u64, off: u64) -> u64 fails { Errno } {
+    let n = bo_node(k, s, h)?
+    let w = wh & 0xffff_ffff
+    let ht = wh >> 32
+    if w == 0 || ht == 0 || w > 16384 || ht > 16384 || pitch < w * 4 || (pitch | off) & 3 != 0 || off + pitch * ht > k.nodes[n].size { fail Errno { e: EINVAL } }
+    for i in 1..NDFB {
+        if k.drm.fb[i].node != 0 { continue }
+        k.drm.fb[i] = DrmFb { node: n, own: s, w, h: ht, pitch, off }
+        return i
+    }
+    fail Errno { e: ENOMEM }
+}
+
+fn drm_ready(k: Kernel, fi: u64) -> u64 needs { Hw } {
+    let s = drm_slot(k, fi) ?? 0
+    if k.drm.due[s] != 0 && now(k) >= k.drm.due[s] { POLLIN } else { 0 }
+}
+
+/// read(2): the flip-complete event.
+fn drm_read(mut k: Kernel, mut ram: [u8], fi: u64, pa: u64, n: u64) -> u64 needs { Hw } fails { Errno } {
+    let s = drm_slot(k, fi)?
+    if n < 32 { fail Errno { e: EINVAL } }
+    if drm_ready(k, fi) == 0 { fail Errno { e: BLOCK } }
+    let t = k.drm.due[s]
+    wr(mut ram, pa, 2 | 32 << 32, 8)
+    wr(mut ram, pa + 8, k.drm.user[s], 8)
+    wr(mut ram, pa + 16, t / 1_000_000_000 | t % 1_000_000_000 / 1000 << 32, 8)
+    wr(mut ram, pa + 24, t / REFRESH & 0xffff_ffff | CRTC << 32, 8)
+    k.drm.due[s] = 0
+    32
+}
+
+fn drm_map(mut k: Kernel, mut ram: [u8], fi: u64, va: u64, len: u64, off: u64, bits: u64) needs { Hw } fails { Errno } {
+    let s = drm_slot(k, fi)?
+    let n = bo_node(k, s, off >> 32)?
+    let o = off & 0xffff_ffff
+    if (va | o) & 4095 != 0 || o + len > k.nodes[n].size { fail Errno { e: EINVAL } }
+    map_node(mut k, mut ram, k.procs[me(k)].root, va, len, n, o, len, bits, true)?
+}

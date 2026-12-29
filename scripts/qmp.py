@@ -45,7 +45,8 @@ class Qmp:
         self.send(*({"type": kind, "data": {"axis": a, "value": v}} for a, v in (("x", x), ("y", y))))
 
 
-def wait_for(path, text, limit=20):
+def wait_for(path, text, limit=20, proc=None):
+    """Wait for `text` in a log; give up when `proc`, the machine writing it, has ended."""
     end = time.time() + limit
     while time.time() < end:
         try:
@@ -53,5 +54,7 @@ def wait_for(path, text, limit=20):
                 return True
         except OSError:
             pass
+        if proc and proc.poll() is not None:
+            return text in open(path, "rb").read()
         time.sleep(0.05)
     return False

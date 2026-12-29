@@ -46,7 +46,7 @@ fn screen_open(mut k: Kernel, mut ram: [u8]) needs { Hw } fails { Errno } {
     let n = (k.scr.cols * k.scr.rows + 4095) / PAGE
     k.scr.cells = bump(mut k.f, n)?
     std.slice.fill(mut ram[k.scr.cells..k.scr.cells + n * PAGE], 32u8)
-    k.scr.at = mmio_map(mut k, mut ram, k.fb.pa, k.fb.pitch * k.fb.h, WC)?
+    k.scr.at = mmio_map(mut k, mut ram, k.fb.pa, std.num.max(k.fb.pitch * k.fb.h, if k.scr.regs != 0 { 1920 * 1080 * 4 } else { 0 }), WC)?
     screen_show(k, ram)
 }
 

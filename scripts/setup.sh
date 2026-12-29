@@ -38,7 +38,7 @@ blob() { # image layer-digest output: official FreeBSD images on Docker Hub
 }
 # Unmodified files of the 15.0 amd64 release used by the boot image.
 FBSD_FILES="usr/sbin/nologin bin usr/bin/env libexec/ld-elf.so.1 lib/libc.so.7 lib/libsys.so.7 lib/libthr.so.3 lib/libm.so.5
- lib/libutil.so.10 lib/libedit.so.8 lib/libtinfow.so.9 lib/libgcc_s.so.1"
+ lib/libutil.so.10 lib/libedit.so.8 lib/libtinfow.so.9 lib/libgcc_s.so.1 lib/libc++.so.1 lib/libcxxrt.so.1 lib/libz.so.6 lib/libelf.so.2"
 if [ ! -d freebsd/sysroot/usr/lib ] || [ ! -e freebsd/rel/libexec/ld-elf.so.1 ]; then
 	blob freebsd/freebsd-notoolchain 61a187f008e6a80d7d6d62af1e5b1f86d514c15ca243c33568f5eb29ff389193 dl/fbsd-base.tgz
 	blob freebsd/freebsd-toolchain 10769504cceb4e7490f1f61d312cb534b232142888ac9d285402b75c075c1c5c dl/fbsd-toolchain.tgz

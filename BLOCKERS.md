@@ -21,9 +21,13 @@ The IR rewriting depends on the exact 0.0.25 output. `scripts/setup.sh` pins tha
 
 ## FreeBSD personality gaps
 
-- `thr_new` and `_umtx_op` are missing, so programs that start threads fail.
+- Threads: robust mutexes are not recovered when their owner dies, and process-shared pthread objects (`UMTX_OP_SHM`) are refused.
 - `exterrctl` (592) and Capsicum are ENOSYS. libc and the base tools carry on without them.
 - Private file mappings of a writable file see later writes until the page is touched (POSIX leaves this open).
+
+## Open defect
+
+- **Rare kernel panic with the Mesa client.** Once in about 80 runs of `gl` the kernel stopped with a general-protection fault on the `iretq` that returns to user mode, while the picture was on the screen (`panic d`). The cause is not known. The panic message now prints the user state being entered, for the next occurrence.
 
 ## Hardware support gaps
 
@@ -32,7 +36,7 @@ The IR rewriting depends on the exact 0.0.25 output. `scripts/setup.sh` pins tha
 3. One CPU runs. The other cores are counted from the MADT and left stopped.
 4. No Meltdown or Spectre mitigations: user processes share page tables with the kernel's map of all RAM, and Coffee Lake CPUs are affected by Meltdown. Do not run untrusted code. SMEP, SMAP, UMIP and W^X are on when the CPU has them.
 5. The date comes from the UEFI firmware at boot. Under direct QEMU boot it is unknown, and continues from the last write to `/data`.
-6. A kernel panic is only visible on the serial console.
+6. A kernel panic is shown on the screen only while the text console owns it; otherwise only on the serial console.
 
 ## Network gaps
 
@@ -45,6 +49,13 @@ The IR rewriting depends on the exact 0.0.25 output. `scripts/setup.sh` pins tha
 - One screen, in the mode the firmware chose; only 32-bit BGRX modes. The font does not scale, so text is small on 4K displays.
 - US keyboard layout only. One xHCI controller is driven; devices on a second one are not seen.
 - No clipboard, no window protocol for other programs, at most four terminals (the kernel has four pseudo-terminals).
+
+## Graphics gaps
+
+- Rendering is by the CPU: Mesa's softpipe, no LLVM and therefore no llvmpipe. virtio-gpu and virgl are not driven.
+- Scan-out copies the picture and has no vertical blank, so it can tear. No hardware cursor, planes or atomic mode setting.
+- A native program cannot link Mesa: its libraries are FreeBSD binaries and need the kernel with `SANGUINALIS_COMPAT_FREEBSD=1`.
+- OpenGL programs take the whole screen; there is no way yet to show them in a desktop window.
 
 ## Audio gaps
 

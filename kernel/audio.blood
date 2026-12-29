@@ -13,6 +13,7 @@ const AFULL: u64 = 32768 // a source with this much waiting blocks
     used: u64    // 1 open, 2 closed but still playing
     mode: u64    // 1 source, 2 sink, 3 both
     vol: u64     // 0..256
+    go: u64      // source: 0 empty, 1 playing, else when it starts even if little is waiting
     to: u64      // bit 0: hardware, bit n + 1: node n
     out: Fifo    // samples to play
     rec: Fifo    // samples recorded by a sink
@@ -34,7 +35,7 @@ const AFULL: u64 = 32768 // a source with this much waiting blocks
 }
 fn no_audio() -> Audio {
     let f = Fifo { r: 0, w: 0, pg: [0; 16] }
-    Audio { kind: 0, on: 0, vol: 256, mute: 0, done: 0, made: 0, late: 0, t0: 0, t1: 0, pos: 0, buf: [0; 16], n: [Anode { used: 0, mode: 0, vol: 256, to: 0, out: f, rec: f }; 8] }
+    Audio { kind: 0, on: 0, vol: 256, mute: 0, done: 0, made: 0, late: 0, t0: 0, t1: 0, pos: 0, buf: [0; 16], n: [Anode { used: 0, mode: 0, vol: 256, go: 0, to: 0, out: f, rec: f }; 8] }
 }
 
 fn audio_open(mut k: Kernel, mut ram: [u8], fl: u64) -> u64 fails { Errno } {
@@ -62,12 +63,13 @@ fn audio_close(mut k: Kernel, mut ram: [u8], i: u64) {
     if k.audio.n[i].out.r == k.audio.n[i].out.w { audio_free(mut k, mut ram, i) } else { k.audio.n[i].used = 2; k.audio.n[i].mode = 1 }
 }
 
-fn audio_io(mut k: Kernel, mut ram: [u8], i: u64, pa: u64, n: u64, out: bool) -> u64 fails { Errno } {
+fn audio_io(mut k: Kernel, mut ram: [u8], i: u64, pa: u64, n: u64, out: bool) -> u64 needs { Hw } fails { Errno } {
     let a = k.audio.n[i]
     let f = if out { a.out } else { a.rec }
     let m = std.num.min(n, if out { AFULL - std.num.min(f.w - f.r, AFULL) } else { f.w - f.r })
     if m == 0 { fail Errno { e: BLOCK } }
     f = fifo_copy(mut k, mut ram, f, if out { f.w } else { f.r }, pa, m, out)?
+    if out && a.go == 0 { k.audio.n[i].go = now(k) + 30 * MS }
     if out { f.w = f.w + m; k.audio.n[i].out = f } else { f.r = f.r + m; k.audio.n[i].rec = f }
     m
 }
@@ -99,7 +101,7 @@ fn audio_mix(mut k: Kernel, mut ram: [u8], n: u64) {
         let sum: [u64; 9] = [0; 9]
         for i in 0..NAUDIO {
             let r = k.audio.n[i].out.r + j
-            if k.audio.n[i].out.w < r + 2 { continue }
+            if k.audio.n[i].go != 1 || k.audio.n[i].out.w < r + 2 { continue }
             let v = scale(r16(ram, k.audio.n[i].out.pg[r / PAGE % 16] + r % PAGE), k.audio.n[i].vol)
             let to = k.audio.n[i].to
             if to & 1 != 0 { sum[0] = sum[0].wrapping_add(v) }
@@ -124,17 +126,29 @@ fn audio_mix(mut k: Kernel, mut ram: [u8], n: u64) {
     k.audio.made = k.audio.made + n
     for i in 0..NAUDIO {
         let f = k.audio.n[i].out
+        if k.audio.n[i].go != 1 { continue }
         k.audio.n[i].out.r = std.num.min(f.r + n, f.w)
-        if k.audio.n[i].used == 2 && k.audio.n[i].out.r == f.w { audio_free(mut k, mut ram, i) }
+        if k.audio.n[i].out.r == f.w {
+            k.audio.n[i].go = 0
+            if k.audio.n[i].used == 2 { audio_free(mut k, mut ram, i) }
+        }
     }
 }
 
 /// Every tick: see how far the hardware got and keep it supplied.
 fn audio_poll(mut k: Kernel, mut ram: [u8]) needs { Hw } {
     let busy = false
-    for i in 0..NAUDIO { if k.audio.n[i].used != 0 { busy = true } }
+    let start = false
+    for i in 0..NAUDIO {
+        let a = k.audio.n[i]
+        if a.used == 0 { continue }
+        busy = true
+        // a source joins once it has filled the mixing distance, or silence would follow its first few samples
+        if a.go > 1 && (a.used == 2 || a.out.w - a.out.r >= AHEAD || now(k) >= a.go) { k.audio.n[i].go = 1 }
+        if k.audio.n[i].go == 1 || a.mode & 2 != 0 { start = true }
+    }
     if k.audio.on == 0 {
-        if !busy { return }
+        if !start { return }
         k.audio.on = 1
         k.audio.done = 0
         k.audio.made = 0

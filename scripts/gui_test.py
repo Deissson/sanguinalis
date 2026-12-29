@@ -102,6 +102,9 @@ def run(name):
         assert wait_for(log, b"typed in the gui", 5), "the command did not run"
         type_("ls\n")  # directories are coloured
         expect("no colours", lambda s: any(s.text(x + 8, y + 36 + r * 16, 3) == "bin" and s.px(x + 8, y + 36 + r * 16 + 5) == 0x92BCE0 for r in range(1, 12)))
+        type_("kms 0 1\n")  # another program takes the screen for a second, then the desktop comes back
+        expect("no full-screen program", lambda s: s.px(0, 0) == s.px(W - 1, H - 1) == 0xFFFFFF and s.px(W // 2, H // 2) >> 16 in (127, 126))
+        expect("the desktop did not return", lambda s: s.text(422, 760, 8) == "Terminal" and any(s.text(x + 8, y + 36 + r * 16, 11) == "kms: shared" for r in range(1, 24)))
         at(x + 200, y + 10)  # drag by the title bar
         q.button("left", True)
         for i in range(1, 6):

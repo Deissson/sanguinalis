@@ -17,6 +17,8 @@ const DEV_CTTY: u64 = 4
 const DEV_INPUT: u64 = 6
 const DEV_FB: u64 = 7
 const DEV_AUDIO: u64 = 8
+const DEV_CARD: u64 = 9
+const DEV_RENDER: u64 = 10
 const DEV_TTY: u64 = 16 // + line: console, then pty slaves
 const DEV_PTM: u64 = 24 // + line: pty masters
 
@@ -159,11 +161,12 @@ fn mount(mut nodes: [Node], ram: [u8], img: u64) -> u64 fails { Errno } {
     // device nodes sit in table order, so node == first + base
     let dev = mknode(mut nodes, 0, b"dev", DIR, 0, 0)?
     let pts = mknode(mut nodes, dev, b"pts", DIR, 0, 0)?
+    let dri = if CONFIG_DRM_KMS { mknode(mut nodes, dev, b"dri", DIR, 0, 0)? } else { NONE }
     let first: u64 = 0
     for b in 0..DEV_PTM + NTTY {
-        let name: [u8] = match b { 0 => b"null", 1 => b"zero", 2 => b"random", 3 => b"ptmx", 4 => b"tty", 5 => b"urandom", 6 => b"input0", 7 => b"fb0", 8 => b"audio0", 16 => b"console", _ => b"" }
+        let name: [u8] = match b { 0 => b"null", 1 => b"zero", 2 => b"random", 3 => b"ptmx", 4 => b"tty", 5 => b"urandom", 6 => b"input0", 7 => b"fb0", 8 => b"audio0", 9 => b"card0", 10 => b"renderD128", 16 => b"console", _ => b"" }
         let n = if b > DEV_TTY && b < DEV_TTY + NTTY { mknode(mut nodes, pts, [(48 + b - DEV_TTY).to_u8()], CHR, b, 0)? }
-            else { mknode(mut nodes, if name.len() == 0 { NONE } else { dev }, name, CHR, b, 0)? }
+            else { mknode(mut nodes, if name.len() == 0 { NONE } else if b == DEV_CARD || b == DEV_RENDER { dri } else { dev }, name, CHR, b, 0)? }
         if b == 0 { first = n }
     }
     first
@@ -210,6 +213,7 @@ fn node_io(mut k: Kernel, mut ram: [u8], fi: u64, pa: u64, n: u64, out: bool) ->
             return if out { tty_write(mut k, mut ram, line, pa, n, master)? } else { tty_read(mut k, mut ram, line, pa, n, master)? }
         }
         if nd.base == DEV_INPUT { return if out { fail Errno { e: ENODEV } } else { input_read(mut k, mut ram, pa, n)? } }
+        if is_drm(nd) { return if out { fail Errno { e: EINVAL } } else { drm_read(mut k, mut ram, fi, pa, n)? } }
         if out { return n }
         if nd.base == DEV_NULL { return 0 }
         for j in 0..n { ram[pa + j] = if nd.base == DEV_ZERO { 0 } else { rnd(mut k.rng).to_u8() } }
@@ -244,14 +248,15 @@ fn file_close(mut k: Kernel, mut ram: [u8], fi: u64) needs { Hw } {
         release(mut k.f, mut ram, k.nodes[i].base)
         k.nodes[i].kind = 0
     }
-    if k.files[fi].refs == 0 && k.nodes[i].parent == NONE && (k.nodes[i].kind == REG || k.nodes[i].kind == DIR) && !node_open(k, i) {
+    if k.files[fi].refs == 0 && k.nodes[i].parent == NONE && (k.nodes[i].kind == REG || k.nodes[i].kind == DIR) && !node_open(k, i) && !(CONFIG_DRM_KMS && drm_holds(k, i)) {
         file_free(mut k, mut ram, i)
     }
     if CONFIG_NET && k.files[fi].refs == 0 && k.nodes[i].kind == SOCK {
         k.nodes[i].kind = 0
         sock_close(mut k, mut ram, k.nodes[i].base)
     }
-    if CONFIG_FB_COMPOSITOR && k.files[fi].refs == 0 && i == k.devs + DEV_FB && !node_open(k, i) { k.scr.off = 0; screen_show(k, ram) }
+    if CONFIG_FB_COMPOSITOR && k.files[fi].refs == 0 && i == k.devs + DEV_FB && !node_open(k, i) && k.drm.crtc == 0 { k.scr.off = 0; screen_show(k, ram) }
+    if k.files[fi].refs == 0 && is_drm(k.nodes[i]) && (try drm_slot(k, fi)) is .Ok(s) { drm_close(mut k, mut ram, s) }
     if CONFIG_AUDIO && k.files[fi].refs == 0 && k.nodes[i].kind == SND {
         k.nodes[i].kind = 0
         audio_close(mut k, mut ram, k.nodes[i].base)

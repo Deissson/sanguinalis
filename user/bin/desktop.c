@@ -12,7 +12,7 @@ enum { INK = 0xece6df, DIM = 0x9a92a0, WINDOW = 0x1b1920, TITLE = 0x2c2833, TITL
 static int W, H, pitch, fbfd, infd;
 static px *fb, *back, *paper;
 static struct rect clip, dirty[24];
-static int ndirty, mx, my, quit;
+static int ndirty, mx, my, quit, away; /* away: another program shows its picture through /dev/dri */
 
 static int min(int a, int b) { return a < b ? a : b; }
 static int max(int a, int b) { return a > b ? a : b; }
@@ -812,6 +812,8 @@ static void draw_dock(void)
 
 static void paint(void)
 {
+	if (away)
+		ndirty = 0;
 	for (int i = 0; i < ndirty; i++) {
 		clip = dirty[i];
 		int n = (clip.x1 - clip.x0) * sizeof(px);
@@ -1036,6 +1038,10 @@ static void events(void)
 				held = 0;
 				if (v.x)
 					press();
+			}
+			if (v.type == EV_SCREEN) {
+				away = !v.x;
+				damage(0, 0, W, H);
 			}
 			if (v.type != EV_KEY)
 				continue;

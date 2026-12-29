@@ -114,7 +114,8 @@ fn boot(mut k: Kernel, mut ram: [u8], info: u64, kstart: u64, kend: u64, kroot: 
     if CONFIG_FB_COMPOSITOR { screen_sync(mut k, mut ram) }
     let e: u64 = 0
     while ram[k.args + e] != 0 { e = e + 1 }
-    let node = found(walk(k.nodes, 0, ram[k.args..k.args + e])?)?
+    let args = k.args
+    let node = found(lookup(mut k, mut ram, 0, args, e)?)?
     let con = found(walk(k.nodes, 0, b"/dev/console")?)?
     let fi = fd_open(mut k, con, 2)?
     let _ = fd_new(mut k, fi, 1, false)?
@@ -134,7 +135,8 @@ fn trap(mut k: Kernel, mut ram: [u8]) needs { Hw } {
     if vec == 0x80 {
         // native: rax = value or -errno. FreeBSD: carry clear + value, or carry set + errno.
         let fbsd = COMPAT_FREEBSD && k.procs[me(k)].abi == FREEBSD
-        k.procs[k.cur].blk = 0
+        let caller = k.cur
+        k.procs[caller].blk = 0
         let (cf, v) = try { (0u64, if fbsd { fbsd_syscall(mut k, mut ram)? } else { native_syscall(mut k, mut ram)? }) }
             catch { Errno { e } => (1u64, e) }
         if cf != 0 && v == BLOCK {
@@ -144,7 +146,7 @@ fn trap(mut k: Kernel, mut ram: [u8]) needs { Hw } {
             resched(mut k, mut ram)
         } else {
             k.stalled = 0
-            k.procs[k.cur].wake = 0
+            k.procs[caller].wake = 0 // exit(2) has switched away from it
         }
         if cf == 0 || v != JUSTRETURN && v != BLOCK {
             k.tf[RAX] = if fbsd || cf == 0 { v } else { 0u64.wrapping_sub(v) }
@@ -175,6 +177,10 @@ fn panic(mut k: Kernel, mut ram: [u8], vec: u32, pc: u64) needs { Hw } {
     num(vec.to_u64(), 16)
     putc(32)
     num(pc, 16)
+    puts(b"\nthread ")
+    num(k.cur, 10)
+    puts(b" rip cs rflags rsp ss")
+    for i in RIP..22 { putc(32); num(k.tf[i], 16) } // the user state being left or entered
     puts(b"\n")
     if CONFIG_FB_COMPOSITOR { screen_sync(mut k, mut ram) }
     Hw.port_out(0xf4, 1, 99)
@@ -184,7 +190,7 @@ fn panic(mut k: Kernel, mut ram: [u8], vec: u32, pc: u64) needs { Hw } {
 fn new_kernel() -> Kernel {
     let sig = Sig { h: 0, flags: 0, mask: 0 }
     let p = Proc {
-        tf: [0; 22], fpu: [0; 512], fs: 0, state: 0, pid: 0, wake: 0, blk: 0, pend: 0, mask: 0, omask: 0, susp: 0, lead: 0,
+        tf: [0; 22], fpu: [0; 512], fs: 0, state: 0, pid: 0, wake: 0, blk: 0, pend: 0, mask: 0, omask: 0, susp: 0, wst: 0, wq: 0, lead: 0,
         ppid: 0, pgid: 0, ctty: 0, status: 0, abi: 0, root: 0, brk0: 0, brk: 0, mtop: 0, cwd: 0, cloexec: 0,
         fds: [0; 32], sig: [sig; 32],
     }
@@ -197,7 +203,7 @@ fn new_kernel() -> Kernel {
         x2apic: 0, lapic: 0, apicid: 0, irqs: 0, mmio: 0, acpi: no_acpi(), fb: Fb { pa: 0, w: 0, h: 0, pitch: 0 },
         npci: 0, pci: [Pci { bdf: 0, id: 0, class: 0, cfg: 0, msi: 0, msix: 0 }; 40],
         epoch: 0, fs: no_fs(), ndisk: 0, disks: [Disk { kind: 0, unit: 0, sectors: 0 }; 4], nvio: 0, vio: [no_vio(); 8], nvme: no_nvme(), xhc: no_xhc(), input: Input { r: 0, w: 0, ev: [0; 256] },
-        net: no_net(), vnet: [0; 32], rtl: no_rtl(), audio: no_audio(), hda: no_hda(), scr: no_screen(), idle: 0,
+        net: no_net(), vnet: [0; 32], rtl: no_rtl(), audio: no_audio(), hda: no_hda(), scr: no_screen(), drm: no_drm(), idle: 0,
     }
 }
 

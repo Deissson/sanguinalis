@@ -4,6 +4,7 @@
 #  echo cat ls sh pwd uname   FreeBSD release/15.0.0 sources + official 15.0 libc.a, linked -static
 #  abi                tests/abi.c: checks of the ABI edges the tools above do not reach
 #  dyn                tests/dyn.c: the same for dynamic linking, waiting and terminals; linked against libc.so.7
+#  thr                tests/thr.c: pthreads
 set -eu
 . "$(dirname "$0")/env.sh"
 cd "$T/freebsd"
@@ -17,6 +18,7 @@ $CC "$S/bin/pwd/pwd.c" -o "$B/pwd" &
 $CC "$S/usr.bin/uname/uname.c" -o "$B/uname" &
 $CC "$R/tests/abi.c" -o "$B/abi" &
 clang --target=x86_64-unknown-freebsd15.0 --sysroot="$PWD/sysroot" -fuse-ld=lld -Os -w -Wl,-s "$R/tests/dyn.c" -o "$B/dyn" &
+clang --target=x86_64-unknown-freebsd15.0 --sysroot="$PWD/sysroot" -fuse-ld=lld -O1 -w -Wl,-s "$R/tests/thr.c" -lpthread -o "$B/thr" &
 (cd "$S/bin/ls" && $CC ls.c cmp.c print.c util.c -lutil -o "$B/ls") &
 (
 	cd shgen
@@ -33,4 +35,4 @@ clang --target=x86_64-unknown-freebsd15.0 --sysroot="$PWD/sysroot" -fuse-ld=lld 
 		"$S/usr.bin/printf/printf.c" builtins.c nodes.c syntax.c -o "$B/sh"
 ) &
 wait
-for f in echo cat ls sh nologin pwd uname abi dyn; do test -s "$B/$f"; done
+for f in echo cat ls sh nologin pwd uname abi dyn thr; do test -s "$B/$f"; done

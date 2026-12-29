@@ -80,7 +80,8 @@ enum { RB_AUTOBOOT, RB_POWEROFF };
 int reboot(int);
 
 /* input: read whole events from /dev/input0 */
-enum { EV_KEY = 1, EV_BUTTON, EV_REL, EV_ABS, EV_WHEEL }; /* key code: USB HID usage; x: 1 down, 0 up; EV_ABS: 0..32767 */
+enum { EV_KEY = 1, EV_BUTTON, EV_REL, EV_ABS, EV_WHEEL, EV_SCREEN }; /* key code: USB HID usage; x: 1 down, 0 up; EV_ABS: 0..32767;
+ * EV_SCREEN: x 0 a program took the screen through /dev/dri, 1 it is back and must be repainted */
 struct input_event { uint8_t type, code; int16_t x, y; uint16_t ms; };
 
 /* screen: map the pixels of /dev/fb0 with MAP_SHARED; 0x00rrggbb each. The text console returns on close */
