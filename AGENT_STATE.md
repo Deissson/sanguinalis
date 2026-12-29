@@ -2,13 +2,14 @@
 
 ## Stage 3 (branch `sanguinalis-stage3`)
 
-Next step: milestone 2, dynamic FreeBSD binaries, copy-on-write and terminals.
+Next step: milestone 3, a higher-half kernel with a full physical map, LAPIC timer preemption and MSI.
 
 Kernel size in bytes, `SANGUINALIS_COMPAT_FREEBSD=0` then `=1`:
 
 | Milestone | text 0 | data 0 | bss 0 | file 0 | text 1 | data 1 | bss 1 | file 1 | Acceptance |
 |---|---|---|---|---|---|---|---|---|---|
 | 1 native ABI and toolchain | 21512 | 184 | 131584 | 25320 | 29587 | 184 | 131584 | 33512 | `scripts/test.sh`, `scripts/all.sh`, `scripts/smoke.sh` pass |
+| 2 dynamic binaries, copy-on-write, terminals | 30411 | 184 | 213504 | 33512 | 45413 | 184 | 213504 | 49896 | `scripts/test.sh` 27 of 27 in both variants, `scripts/smoke.sh` 18 of 18 |
 
 ## Stage 2 record
 

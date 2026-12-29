@@ -118,7 +118,7 @@ static int builtin(struct cmd *c)
 static void pipeline(struct cmd *c, int n, int bg)
 {
 	int in = -1, p[2], st = 0;
-	pid_t last = 0;
+	pid_t last = 0, job = 0;
 	if (n == 1 && builtin(c))
 		return;
 	for (int i = 0; i < n; i++) {
@@ -130,7 +130,15 @@ static void pipeline(struct cmd *c, int n, int bg)
 			dprintf(2, "sh: fork: %s\n", strerror(errno));
 			break;
 		}
+		if (interactive && !job)
+			job = last ? last : getpid();
+		if (interactive) { /* both sides, so neither has to win a race */
+			setpgid(last, job);
+			if (!bg)
+				ioctl(0, TIOCSPGRP, &job);
+		}
 		if (!last) {
+			interactive = 0;
 			if (in >= 0) {
 				dup2(in, 0);
 				close(in);
@@ -249,6 +257,7 @@ int main(int argc, char **argv)
 	for (;;) { /* a line at a time, so children share the rest of stdin */
 		if (interactive && !n) {
 			char d[256];
+			ioctl(0, TIOCSPGRP, &(int){ 0x7fffffff }); /* ^C at the prompt only clears the line */
 			printf("%s $ ", getcwd(d, sizeof d) ? d : "?");
 		}
 		ssize_t r = read(fd, line + n, fd ? 1 : sizeof line - 1 - n);

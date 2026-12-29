@@ -35,14 +35,19 @@ case_ native missing 98 '^boot: error 2$' /bin/nosuch
 case_ native sh 5 "$NRC" /bin/sh /etc/rc
 CPU=max case_ native sh-cpumax 5 "$NRC" /bin/sh /etc/rc
 MEM=32 case_ native sh-32m 5 "$NRC" /bin/sh /etc/rc
-case_ freebsd echo 0 '^hello freebsd$~init: status 0' $F/bin/echo hello freebsd
+case_ freebsd echo 0 '^hello freebsd$~init: status 0' $F/static/echo hello freebsd
 case_ freebsd nologin 1 'This account is currently not available' $F/usr/sbin/nologin
-case_ freebsd ls 0 ' bin$~ dev$~ etc$~ tmp$' $F/bin/ls -la /
+case_ freebsd ls 0 ' bin$~ dev$~ etc$~ tmp$' $F/static/ls -la /
+case_ freebsd pipeline 0 '^hello$~^bin .*etc.*tmp~^status 3$~^missing 127$~init: status 0' $F/static/sh /etc/rc.pipe
+case_ freebsd dyn-env 0 'init: status 0' $F/usr/bin/env
+case_ freebsd dyn-ls 0 ' bin$~ dev$~ etc$~ tmp$~init: status 0' $F/bin/ls -la /
+case_ freebsd dyn-sh 5 '^/etc$~^dyn 42$~^PWD=/etc$~init: status 1280' $F/bin/sh /etc/rc.dyn
+case_ freebsd dyn 0 '^dyn: 24 checks, 0 failed$~init: status 0' $F/static/dyn
 case_ freebsd native 5 "$NRC" /bin/sh /etc/rc
-case_ freebsd sh 5 "$FRC" $F/bin/sh /etc/rc.freebsd
-CPU=max case_ freebsd sh-cpumax 5 "$FRC" $F/bin/sh /etc/rc.freebsd
-MEM=32 case_ freebsd sh-32m 5 "$FRC" $F/bin/sh /etc/rc.freebsd
-MEM=1024 case_ freebsd sh-1g 5 "$FRC" $F/bin/sh /etc/rc.freebsd
+case_ freebsd sh 5 "$FRC" $F/static/sh /etc/rc.freebsd
+CPU=max case_ freebsd sh-cpumax 5 "$FRC" $F/static/sh /etc/rc.freebsd
+MEM=32 case_ freebsd sh-32m 5 "$FRC" $F/static/sh /etc/rc.freebsd
+MEM=1024 case_ freebsd sh-1g 5 "$FRC" $F/static/sh /etc/rc.freebsd
 wait
 for n in $list; do cat "$O/$n.res"; done | tee "$O/summary.txt"
 ! grep -q ^FAIL "$O/summary.txt"

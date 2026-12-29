@@ -1,0 +1,68 @@
+/// Readiness and time: the pieces poll, sleep and (for FreeBSD) select and kevent are built from.
+namespace kernel
+
+const POLLIN: u64 = 1
+const POLLOUT: u64 = 4
+const POLLHUP: u64 = 16
+
+/// Which of POLLIN | POLLOUT | POLLHUP hold for open file `fi`.
+fn ready(k: Kernel, fi: u64) -> u64 {
+    let n = k.files[fi].node
+    let nd = k.nodes[n]
+    if nd.kind == FIFO {
+        if k.files[fi].mode & 3 == 1 {
+            return if !has_end(k.files, n, 0) { POLLOUT | POLLHUP } else if nd.size - nd.cap < PAGE { POLLOUT } else { 0 }
+        }
+        return (if nd.size != nd.cap { POLLIN } else { 0 }) | (if has_end(k.files, n, 1) { 0 } else { POLLHUP })
+    }
+    if nd.kind == CHR && nd.base >= DEV_PTM {
+        let t = k.ttys[nd.base - DEV_PTM]
+        let hup = t.used != 0 && !node_open(k, k.devs + DEV_TTY + nd.base - DEV_PTM)
+        return (if t.or != t.ow { POLLIN } else { 0 }) | POLLOUT | (if hup { POLLHUP } else { 0 })
+    }
+    if nd.kind == CHR && nd.base >= DEV_TTY {
+        let t = k.ttys[nd.base - DEV_TTY]
+        return (if t.ir != t.ic || t.eof != 0 { POLLIN } else { 0 }) | (if t.ow - t.or + 2 <= RING { POLLOUT } else { 0 })
+    }
+    POLLIN | POLLOUT
+}
+
+/// Nanoseconds since boot.
+fn now(k: Kernel) -> u64 needs { Hw } {
+    let t = Hw.tsc() - k.tsc0
+    // split so the product cannot overflow
+    t / k.mhz * 1000 + t % k.mhz * 1000 / k.mhz
+}
+
+/// Has the current call's timeout passed? The deadline is set on the first try and survives restarts.
+/// `ns == u64.MAX` never expires.
+fn expired(mut k: Kernel, ns: u64) -> bool needs { Hw } {
+    if ns == std.u64.MAX { return false }
+    let t = now(k)
+    if k.procs[k.cur].wake == 0 { k.procs[k.cur].wake = std.num.max(t.saturating_add(ns), 1) }
+    t >= k.procs[k.cur].wake
+}
+
+fn sleep(mut k: Kernel, ns: u64) needs { Hw } fails { Errno } { if !expired(mut k, ns) { fail Errno { e: BLOCK } } }
+
+/// poll(2): `ms` is an i32, negative for no timeout.
+fn poll(mut k: Kernel, mut ram: [u8], va: u64, n: u64, ns: u64) -> u64 needs { Hw } fails { Errno } {
+    if n > NFD * 2 { fail Errno { e: EINVAL } }
+    let hits: u64 = 0
+    for i in 0..n {
+        let v = uget(mut k, mut ram, va, i * 8)?
+        let fd = v & 0xffff_ffff
+        let want = v >> 32 & 0xffff
+        let got: u64 = 0
+        if fd.to_i32() >= 0 {
+            // RDNORM and WRNORM follow IN and OUT; a closed descriptor reports POLLNVAL
+            got = if (try fd_file(k, fd)) is .Ok(fi) { let r = ready(k, fi); (r | (r & 1) << 6) & (want | POLLHUP) } else { 32 }
+        }
+        if got != 0 { hits = hits + 1 }
+        given(mut k, mut ram, va + i * 8 + 6, got, 2)?
+    }
+    if hits == 0 && !expired(mut k, ns) { fail Errno { e: BLOCK } }
+    hits
+}
+
+fn ms_ns(ms: u64) -> u64 { if ms.to_i32() < 0 { std.u64.MAX } else { (ms & 0x7fff_ffff) * 1_000_000 } }

@@ -19,14 +19,11 @@ Nothing here blocks the milestones; each item lists the workaround in use.
 
 The IR rewriting depends on the exact 0.0.25 output. `scripts/setup.sh` pins that release by hash; an upgrade needs `scripts/build.sh` re-checked.
 
-## Needed for dynamically linked binaries
+## FreeBSD personality gaps
 
-The release's own `echo`, `ls` and `sh` are dynamic, so only static builds of them run here.
-
-1. Load `PT_INTERP` (`/libexec/ld-elf.so.1`) and `ET_DYN` images at a chosen base, and set `AT_BASE`.
-2. Put `ld-elf.so.1`, `libc.so.7`, `libsys.so.7` and friends in the image. Raise the 32-byte name and 96-node limits if needed.
-3. Reuse of freed mmap addresses, and whatever calls rtld needs beyond the current set (the ENOSYS trace will name them).
-4. Private file mappings, which rtld relies on, already work.
+- `thr_new` and `_umtx_op` are missing, so programs that start threads fail.
+- `exterrctl` (592) and Capsicum are ENOSYS. libc and the base tools carry on without them.
+- Private file mappings of a writable file see later writes until the page is touched (POSIX leaves this open).
 
 ## Needed for real hardware
 

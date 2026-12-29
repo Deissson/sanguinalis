@@ -3,21 +3,22 @@ namespace kernel
 
 /// Open-file index behind `fd`.
 fn fd_file(k: Kernel, fd: u64) -> u64 fails { Errno } {
-    let v = if fd < NFD { k.procs[k.cur].fds[fd].to_u64() } else { 0 }
+    let v = if fd < NFD { k.procs[me(k)].fds[fd].to_u64() } else { 0 }
     if v == 0 { fail Errno { e: EBADF } }
     v - 1
 }
 
 fn fd_close(mut k: Kernel, mut ram: [u8], fd: u64) fails { Errno } {
     let fi = fd_file(k, fd)?
-    k.procs[k.cur].fds[fd] = 0
-    k.procs[k.cur].cloexec = k.procs[k.cur].cloexec & ((1 << fd) ^ std.u64.MAX)
+    let c = me(k)
+    k.procs[c].fds[fd] = 0
+    k.procs[c].cloexec = k.procs[c].cloexec & ((1 << fd) ^ std.u64.MAX)
     file_close(mut k, mut ram, fi)
 }
 
 /// Install one more reference to file `fi` at the lowest free descriptor >= `min`.
 fn fd_new(mut k: Kernel, fi: u64, min: u64, cloexec: bool) -> u64 fails { Errno } {
-    let c = k.cur
+    let c = me(k)
     for i in std.num.min(min, NFD)..NFD {
         if k.procs[c].fds[i] == 0 {
             k.procs[c].fds[i] = (fi + 1).to_u8()
@@ -40,49 +41,63 @@ fn fd_open(mut k: Kernel, node: u64, mode: u64) -> u64 fails { Errno } {
     fail Errno { e: EMFILE }
 }
 
-fn fork(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errno } {
-    let c = k.cur
-    for n in 0..NPROC {
-        if k.procs[n].state != 0 { continue }
-        let root = frame(mut k.f, mut ram)?
-        try { clone_tree(mut k.f, mut ram, k.procs[c].root, root, 4)? }
-        catch { Errno { e } => { drop_tree(mut k.f, mut ram, root, 4); fail Errno { e } } }
-        wr(mut ram, root + 4088, r64(ram, k.kroot + 4088), 8)
-        save(mut k)
-        k.procs[n] = k.procs[c]
-        k.pids = k.pids + 1
-        k.procs[n].pid = k.pids
-        k.procs[n].ppid = k.procs[c].pid
-        k.procs[n].root = root
-        k.procs[n].pend = 0
-        k.procs[n].tf[RAX] = 0
-        k.procs[n].tf[RFLAGS] = k.tf[RFLAGS] & 0xffff_fffe
-        for fd in k.procs[n].fds { if fd != 0 { k.files[fd.to_u64() - 1].refs = k.files[fd.to_u64() - 1].refs + 1 } }
-        return k.pids
-    }
+fn free_slot(k: Kernel) -> u64 fails { Errno } {
+    for n in 0..NPROC { if k.procs[n].state == 0 { return n } }
     fail Errno { e: EAGAIN }
+}
+
+/// Copy the calling process; private memory becomes copy-on-write in both.
+fn fork(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errno } {
+    let l = me(k)
+    let n = free_slot(k)?
+    let root = new_root(mut k.f, mut ram, k.kroot)?
+    try { clone_tree(mut k.f, mut ram, k.procs[l].root, root, 4)? }
+    catch { Errno { e } => { drop_tree(mut k.f, mut ram, root, 4); fail Errno { e } } }
+    save(mut k)
+    let c = k.cur
+    k.procs[n] = k.procs[l]
+    k.procs[n].tf = k.procs[c].tf
+    k.procs[n].fpu = k.procs[c].fpu
+    k.procs[n].fs = k.procs[c].fs
+    k.procs[n].mask = k.procs[c].mask
+    k.pids = k.pids + 1
+    k.procs[n].pid = k.pids
+    k.procs[n].ppid = k.procs[l].pid
+    k.procs[n].lead = n
+    k.procs[n].root = root
+    k.procs[n].pend = 0
+    k.procs[n].tf[RAX] = 0
+    k.procs[n].tf[RFLAGS] = k.tf[RFLAGS] & 0xffff_fffe
+    for fd in k.procs[n].fds { if fd != 0 { k.files[fd.to_u64() - 1].refs = k.files[fd.to_u64() - 1].refs + 1 } }
+    k.pids
 }
 const EAGAIN: u64 = 35
 
-/// Terminate the current process with a wait(2) status. pid 1 ends the machine.
+/// End the calling process, all its threads included, with a wait(2) status. pid 1 ends the machine.
 fn exit(mut k: Kernel, mut ram: [u8], status: u64) needs { Hw } {
-    let c = k.cur
-    if k.procs[c].pid == 1 {
+    let c = me(k)
+    let pid = k.procs[c].pid
+    if pid == 1 {
         puts(b"init: status ")
         num(status, 10)
         puts(b"\n")
         Hw.exit((status >> 8 | status & 127).to_u8())
     }
+    for i in 0..NPROC { if i != c && k.procs[i].state != 0 && k.procs[i].lead == c { k.procs[i].state = 0 } }
+    k.cur = c
     for i in 0..NFD { fd_close(mut k, mut ram, i) ?? () }
     Hw.cr3(k.kroot)
     drop_tree(mut k.f, mut ram, k.procs[c].root, 4)
+    k.procs[c].root = k.kroot
     k.procs[c].state = ZOMBIE
     k.procs[c].status = status
     for i in 0..NPROC {
-        if k.procs[i].ppid == k.procs[c].pid { k.procs[i].ppid = 1 }
+        if k.procs[i].state == 0 || k.procs[i].lead != i { continue }
+        if k.procs[i].ppid == pid { k.procs[i].ppid = 1 }
         if k.procs[i].state == RUN && k.procs[i].pid == k.procs[c].ppid { raise(mut k.procs[i], 20) } // SIGCHLD
     }
-    resched(mut k)
+    k.stalled = 0
+    resched(mut k, mut ram)
 }
 
 /// Save the live registers into the current thread control block.
@@ -93,16 +108,40 @@ fn save(mut k: Kernel) needs { Hw } {
     Hw.fpu_save(mut k.procs[c].fpu)
 }
 
-/// Cooperative round-robin: run the next runnable process (possibly the same one).
-fn resched(mut k: Kernel) needs { Hw } {
+/// Round-robin: run the next runnable thread, possibly the same one. When every thread has blocked since
+/// anything last happened, wait for the outside world first.
+fn resched(mut k: Kernel, mut ram: [u8]) needs { Hw } {
     save(mut k)
+    let live: u64 = 0
+    for i in 0..NPROC { if k.procs[i].state == RUN { live = live + 1 } }
+    if k.stalled >= live { k.stalled = 0; Hw.idle(); poll_devices(mut k, mut ram) }
     let n = (k.cur + 1) % NPROC
     while k.procs[n].state != RUN { n = (n + 1) % NPROC }
     k.cur = n
     k.tf = k.procs[n].tf
     Hw.set_fsbase(k.procs[n].fs)
     Hw.fpu_load(k.procs[n].fpu)
-    Hw.cr3(k.procs[n].root)
+    Hw.cr3(k.procs[me(k)].root)
+}
+
+/// Collect input that arrived without a system call asking for it.
+fn poll_devices(mut k: Kernel, mut ram: [u8]) needs { Hw } {
+    for _ in 0..64u64 {
+        let c = Hw.getc()
+        if c < 0 { break }
+        tty_input(mut k, mut ram, 0, c.to_u8())
+    }
+}
+
+/// Signal every process of group `pgid`; false when there is none. Signal 0 only looks.
+fn kill_group(mut k: Kernel, pgid: u64, sig: u64) -> bool {
+    let hit = false
+    for i in 0..NPROC {
+        if k.procs[i].state != RUN || k.procs[i].lead != i || k.procs[i].pgid != pgid { continue }
+        hit = true
+        if sig != 0 { raise(mut k.procs[i], sig) }
+    }
+    hit
 }
 
 /// Would signal `i + 1` be discarded?
@@ -114,27 +153,29 @@ fn raise(mut p: Proc, sig: u64) { if !ignored(p, sig - 1) { p.pend = p.pend | 1 
 /// A synchronous fault: queue `sig`, or die now if it is blocked or ignored.
 fn fault(mut k: Kernel, mut ram: [u8], sig: u64) needs { Hw } {
     let c = k.cur
-    if k.procs[c].mask >> (sig - 1) & 1 != 0 || k.procs[c].sig[sig - 1].h == 1 { exit(mut k, mut ram, sig) }
+    if k.procs[c].mask >> (sig - 1) & 1 != 0 || k.procs[me(k)].sig[sig - 1].h == 1 { exit(mut k, mut ram, sig) }
     else { k.procs[c].pend = k.procs[c].pend | 1 << (sig - 1) }
 }
 
-/// Default action is "ignore" for URG, TSTP, CONT, CHLD, TTIN, TTOU, IO, WINCH and INFO (no job control).
+/// Default action is "ignore" for URG, TSTP, CONT, CHLD, TTIN, TTOU, IO, WINCH and INFO (nothing ever stops).
 const SIG_IGNORED: u64 = 0x187e_8000
 
-/// Deliver pending signals to whichever process is about to return to user mode.
+/// Deliver pending signals to whichever thread is about to return to user mode.
 fn signals(mut k: Kernel, mut ram: [u8]) needs { Hw } {
     while true {
         let c = k.cur
-        let ready = k.procs[c].pend & (k.procs[c].mask ^ std.u64.MAX)
+        let l = me(k)
+        let ready = (k.procs[c].pend | k.procs[l].pend) & (k.procs[c].mask ^ std.u64.MAX)
         if ready == 0 {
             if k.procs[c].susp != 0 { k.procs[c].mask = k.procs[c].omask; k.procs[c].susp = 0 }
             return
         }
         let i: u64 = 0
         while ready >> i & 1 == 0 { i = i + 1 }
-        k.procs[c].pend = k.procs[c].pend ^ 1 << i
-        let s = k.procs[c].sig[i]
-        if ignored(k.procs[c], i) { continue }
+        k.procs[c].pend = k.procs[c].pend & (1 << i ^ std.u64.MAX)
+        k.procs[l].pend = k.procs[l].pend & (1 << i ^ std.u64.MAX)
+        let s = k.procs[l].sig[i]
+        if ignored(k.procs[l], i) { continue }
         if s.h == 0 { exit(mut k, mut ram, i + 1); continue }
         // only the FreeBSD personality can install handlers
         if COMPAT_FREEBSD { try { fbsd_sendsig(mut k, mut ram, i, s)? } catch { _ => exit(mut k, mut ram, 11) } }

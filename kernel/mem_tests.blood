@@ -3,7 +3,12 @@ namespace kernel
 const T_END: u64 = 0x100000
 
 fn t_ram() -> Vec<u8> { Vec.filled<u8>(T_END, 0xaau8) }
-fn t_frames() -> Frames { Frames { next: 0x1000, end: T_END, free: 0 } }
+fn t_frames(mut ram: Vec<u8>) -> Frames fails { Errno } {
+    let f = no_frames()
+    add_region(mut f, 0x1000, T_END)
+    init_refs(mut f, mut ram, T_END)?
+    f
+}
 
 test "wr and r64 agree" {
     let ram = t_ram()
@@ -14,10 +19,10 @@ test "wr and r64 agree" {
 
 test "frames are zeroed, reused and bounded" {
     let ram = t_ram()
-    let f = t_frames()
+    let f = t_frames(mut ram)?
     let a = frame(mut f, mut ram)?
     let b = frame(mut f, mut ram)?
-    assert a == 0x1000 && b == 0x2000 && ram[a] == 0 && ram[b + 4095] == 0
+    assert a == 0x2000 && b == 0x3000 && ram[a] == 0 && ram[b + 4095] == 0
     release(mut f, mut ram, a)
     assert frame(mut f, mut ram)? == a && r64(ram, a) == 0
     assert (try bump(mut f, 1000)) is .Err(Errno { e: 12 })
@@ -25,13 +30,13 @@ test "frames are zeroed, reused and bounded" {
 
 test "lazy pages materialise on first touch with permission checks" {
     let ram = t_ram()
-    let f = t_frames()
+    let f = t_frames(mut ram)?
     let root = frame(mut f, mut ram)?
     remap(mut f, mut ram, root, 0x400000, 0x402000, RESERVE, prot_bits(3)?)?
     remap(mut f, mut ram, root, 0x402000, 0x403000, RESERVE, prot_bits(1)?)?
-    let used = f.next
+    let used = f.used
     let pa = user_pa(mut f, mut ram, root, 0x401008, true)?
-    assert pa & 4095 == 8 && f.next == used + PAGE
+    assert pa & 4095 == 8 && f.used == used + 1
     assert user_pa(mut f, mut ram, root, 0x401008, false)? == pa
     assert (try user_pa(mut f, mut ram, root, 0x402000, true)) is .Err(Errno { e: 14 })
     assert (try user_pa(mut f, mut ram, root, 0x403000, false)) is .Err(Errno { e: 14 })
@@ -40,7 +45,7 @@ test "lazy pages materialise on first touch with permission checks" {
 
 test "ucopy crosses pages both ways" {
     let ram = t_ram()
-    let f = t_frames()
+    let f = t_frames(mut ram)?
     let root = frame(mut f, mut ram)?
     let buf = bump(mut f, 2)?
     remap(mut f, mut ram, root, 0x400000, 0x403000, RESERVE, prot_bits(3)?)?
@@ -59,7 +64,7 @@ test "write xor execute is enforced" {
 
 test "map_file shares read-only pages, copies writable ones and zero-fills bss" {
     let ram = t_ram()
-    let f = t_frames()
+    let f = t_frames(mut ram)?
     let root = frame(mut f, mut ram)?
     let file = bump(mut f, 2)?
     for i in 0..8192u64 { ram[file + i] = 0x5a }
@@ -70,32 +75,60 @@ test "map_file shares read-only pages, copies writable ones and zero-fills bss" 
     assert pa != file + 0x10 && ram[pa] == 0x5a && ram[pa + 0x1f] == 0x5a && ram[pa + 0x20] == 0 && ram[pa - 1] == 0
 }
 
-test "fork copies owned pages, aliases shared ones, and drop_tree returns every frame" {
+test "fork is copy-on-write, shares what must stay shared, and drop_tree returns every frame" {
     let ram = t_ram()
-    let f = t_frames()
-    let root = frame(mut f, mut ram)?
+    let f = t_frames(mut ram)?
     let file = bump(mut f, 1)?
+    let start = f.used
+    let root = frame(mut f, mut ram)?
     map_file(mut f, mut ram, root, 0x200000, 4096, file, 4096, prot_bits(1)?, true)?
     remap(mut f, mut ram, root, 0x400000, 0x401000, RESERVE, prot_bits(3)?)?
+    let shm = frame(mut f, mut ram)?
+    map_phys(mut f, mut ram, root, 0x500000, 4096, shm, prot_bits(3)? | OWN)?
+    drop_ref(mut f, mut ram, shm)
     let a = user_pa(mut f, mut ram, root, 0x400000, true)?
     ram[a] = 9
-    let mark = f.next
+    let before = f.used
     let kid = frame(mut f, mut ram)?
     clone_tree(mut f, mut ram, root, kid, 4)?
+    let tables = f.used - before
+    assert user_pa(mut f, mut ram, kid, 0x400000, false)? == a && refs(f, ram, a) == 2
     let b = user_pa(mut f, mut ram, kid, 0x400000, true)?
-    assert b != a && ram[b] == 9
+    assert b != a && ram[b] == 9 && refs(f, ram, a) == 1 && f.used == before + tables + 1
+    assert user_pa(mut f, mut ram, root, 0x400000, true)? == a // the last holder keeps the frame
     assert user_pa(mut f, mut ram, kid, 0x200000, false)? == file
-    let used = (f.next - mark) / PAGE
+    assert user_pa(mut f, mut ram, kid, 0x500000, true)? == shm && refs(f, ram, shm) == 2
     drop_tree(mut f, mut ram, kid, 4)
-    let n: u64 = 0
-    let p = f.free
-    while p != 0 { n = n + 1; p = r64(ram, p) }
-    assert n == used
+    assert f.used == before
+    drop_tree(mut f, mut ram, root, 4)
+    assert f.used == start
+}
+
+test "writable file mappings copy on write and leave the file alone" {
+    let ram = t_ram()
+    let f = t_frames(mut ram)?
+    let root = frame(mut f, mut ram)?
+    let file = bump(mut f, 1)?
+    ram[file] = 7
+    map_file(mut f, mut ram, root, 0x200000, 4096, file, 4096, prot_bits(3)?, true)?
+    assert user_pa(mut f, mut ram, root, 0x200000, false)? == file
+    let pa = user_pa(mut f, mut ram, root, 0x200000, true)?
+    assert pa != file && ram[pa] == 7 && f.flush == 1
+}
+
+test "allocation spans regions" {
+    let ram = t_ram()
+    let f = no_frames()
+    add_region(mut f, 0x1000, 0x3000)
+    add_region(mut f, 0x8000, 0xc000)
+    init_refs(mut f, mut ram, 0xc000)?
+    assert f.total == 6 && bump(mut f, 3)? == 0x8000 && frame(mut f, mut ram)? == 0x2000 && frame(mut f, mut ram)? == 0xb000
+    assert (try frame(mut f, mut ram)) is .Err(Errno { e: 12 })
 }
 
 test "mprotect to writable un-shares a file page" {
     let ram = t_ram()
-    let f = t_frames()
+    let f = t_frames(mut ram)?
     let root = frame(mut f, mut ram)?
     let file = bump(mut f, 1)?
     map_file(mut f, mut ram, root, 0x200000, 4096, file, 4096, prot_bits(1)?, true)?

@@ -13,6 +13,6 @@ SECTIONS
 	.data : AT(ADDR(.data) - KBASE) { *(.data .data.*) } :data
 	.bss : AT(ADDR(.bss) - KBASE) { *(.bss .bss.*) } :data
 	. = ALIGN(4096); _end = .;
-	/DISCARD/ : { *(.comment) *(.eh_frame) *(.note.GNU-stack) *(.llvm_addrsig) *(.blood_*) }
+	/DISCARD/ : { *(.comment) *(.eh_frame) *(.note.GNU-stack) *(.llvm_addrsig) *(.blood_*) *(.stack_sizes) }
 }
 ASSERT(_end < KBASE + 0x200000, "kernel must fit the 4K-mapped first 2 MiB")

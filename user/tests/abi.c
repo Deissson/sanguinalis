@@ -92,6 +92,62 @@ int main(int argc, char **argv)
 	E("kill nobody", kill(9999, 0), ESRCH);
 	E("exec missing", execve("/nope", argv, environ), ENOENT);
 	E("exec a text file", execve("/etc/motd", argv, environ), ENOEXEC);
+	/* copy-on-write: four writers at once, each through its own pipe message */
+	static int page[8][1024];
+	pipe(p);
+	for (int k = 1; k <= 4; k++)
+		if (!fork()) {
+			int ok = 1;
+			for (int r = 0; r < 200; r++)
+				for (int i = 0; i < 8; i++) {
+					page[i][k] += k;
+					ok &= page[i][k] == (r + 1) * k && !page[i][k % 4 + 1];
+				}
+			write(p[1], &ok, 4);
+			_exit(0);
+		}
+	int all = 1, one;
+	for (int k = 0; k < 4; k++) {
+		all &= read(p[0], &one, 4) == 4 && one;
+		waitpid(-1, 0, 0);
+	}
+	T("copy-on-write", all && !page[0][1] && !page[7][4]);
+	/* waiting */
+	struct pollfd pf = { p[0], POLLIN, 0 };
+	uint64_t t0 = nanotime();
+	T("poll times out", poll(&pf, 1, 30) == 0 && nanotime() - t0 >= 30000000);
+	write(p[1], "x", 1);
+	T("poll sees data", poll(&pf, 1, -1) == 1 && pf.revents == POLLIN);
+	t0 = nanotime();
+	T("sleep", nanosleep_ns(20000000) == 0 && nanotime() - t0 >= 20000000);
+	/* a pseudo-terminal runs a program that ^C stops */
+	int m0 = open("/dev/ptmx", O_RDWR), num;
+	T("ptmx", m0 >= 0 && ioctl(m0, TIOCGPTN, &num) == 0);
+	if (!(c = fork())) {
+		snprintf(b, sizeof b, "/dev/pts/%d", num);
+		setpgid(0, 0);
+		int sl = open(b, O_RDWR);
+		ioctl(sl, TIOCSCTTY, 0);
+		dup2(sl, 0);
+		write(sl, "up\n", 3);
+		read(0, b, sizeof b);
+		write(sl, b, 3);
+		for (;;)
+			read(0, b, sizeof b);
+	}
+	memset(b, 0, sizeof b);
+	T("pty output", read(m0, b, sizeof b) == 4 && !strcmp(b, "up\r\n"));
+	write(m0, "abc\n", 4);
+	for (got = 0; got < 8;) {
+		ssize_t r = read(m0, b + got, sizeof b - got);
+		if (r <= 0)
+			break;
+		got += r;
+	}
+	T("pty echo and line", !memcmp(b, "abc\r\nabc", 8));
+	write(m0, "\3", 1);
+	T("^C", waitpid(c, &st, 0) == c && WTERMSIG(st) == 2);
+	close(m0);
 	snprintf(b, sizeof b, "%5d|%-4s|%04x|%lu|%.2s|%c%%", -42, "ab", 255, 1ul << 40, "xyz", 'q');
 	T("snprintf", !strcmp(b, "  -42|ab  |00ff|1099511627776|xy|q%"));
 	printf("native abi: %d checks, %d failed\n", n, fails);

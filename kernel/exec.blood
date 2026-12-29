@@ -5,30 +5,43 @@ namespace kernel
 const TRAMP: u64 = 0x7fff_ffff_e000
 const STACK: u64 = 0x100000
 
-@derive(Copy) struct Elf { abi: u64, entry: u64, phdr: u64, phnum: u64, end: u64 }
+@derive(Copy) struct Elf { abi: u64, entry: u64, phdr: u64, phnum: u64, end: u64, interp: u64, ilen: u64 }
 
-/// Map every PT_LOAD of the image at physical `img` into `root`. Text and rodata alias the image when
-/// `share`; a segment that is both writable and executable, or needs an interpreter, is refused.
-fn load_elf(mut f: Frames, mut ram: [u8], root: u64, img: u64, size: u64, share: bool) -> Elf fails { Errno } {
-    // \x7fELF, 64-bit, little-endian, v1, brand; then ET_EXEC | EM_X86_64
+/// Map every PT_LOAD of the image at physical `img` into `root`. Full pages alias the image when `share`.
+/// A segment that is both writable and executable is refused. Position-independent images (ET_DYN) are
+/// FreeBSD only and load at `base`; `interp` is where the image names its run-time linker.
+fn load_elf(mut f: Frames, mut ram: [u8], root: u64, img: u64, size: u64, share: bool, base: u64) -> Elf fails { Errno } {
+    // \x7fELF, 64-bit, little-endian, v1, brand; then EM_X86_64 << 16 | ET_EXEC or ET_DYN
     let id = r64(ram, if size < 64 { 0 } else { img })
     let abi = id >> 56
-    if size < 64 || id & 0xff_ffff_ffff_ffff != 0x010102464c457f || r32(ram, img + 16) != 0x003e0002 { fail Errno { e: ENOEXEC } }
+    if size < 64 || id & 0xff_ffff_ffff_ffff != 0x010102464c457f || r16(ram, img + 18) != 62 { fail Errno { e: ENOEXEC } }
     if abi != NATIVE && (!COMPAT_FREEBSD || abi != FREEBSD) { fail Errno { e: ENOEXEC } }
-    let r = Elf { abi, entry: r64(ram, img + 24), phdr: 0, phnum: r16(ram, img + 56), end: 0 }
+    let kind = r16(ram, img + 16)
+    if kind != 2 && (kind != 3 || abi == NATIVE) { fail Errno { e: ENOEXEC } }
+    let bias = if kind == 3 { base } else { 0 }
+    let entry = r64(ram, img + 24)
+    let r = Elf { abi, entry: bias, phdr: 0, phnum: r16(ram, img + 56), end: 0, interp: 0, ilen: 0 }
     let phoff = r64(ram, img + 32)
-    if phoff > size || r.phnum * 56 > size - phoff || r.entry >= UMAX { fail Errno { e: ENOEXEC } }
+    if phoff > size || r.phnum * 56 > size - phoff || entry >= UMAX - base { fail Errno { e: ENOEXEC } }
+    r.entry = bias + entry
     for i in 0..r.phnum {
         let ph = img + phoff + i * 56
         let kind = r32(ram, ph)
-        if kind == 3 { fail Errno { e: ENOEXEC } }
-        if kind != 1 { continue }
+        if kind != 1 && kind != 3 { continue }
         let fl = r32(ram, ph + 4)
         let off = r64(ram, ph + 8)
         let va = r64(ram, ph + 16)
         let len = r64(ram, ph + 32)
         let mem = r64(ram, ph + 40)
-        if off > size || len > size - off || len > mem || va >= TRAMP || mem > TRAMP - va { fail Errno { e: ENOEXEC } }
+        if off > size || len > size - off { fail Errno { e: ENOEXEC } }
+        if kind == 3 { // PT_INTERP: a NUL-terminated path
+            if abi == NATIVE || len < 2 || len > 256 || ram[img + off + len - 1] != 0 { fail Errno { e: ENOEXEC } }
+            r.interp = img + off
+            r.ilen = len - 1
+            continue
+        }
+        if len > mem || va >= TRAMP - bias || mem > TRAMP - bias - va { fail Errno { e: ENOEXEC } }
+        va = va + bias
         // PF_X/W/R = 1/2/4 -> PROT_R/W/X = 1/2/4
         let bits = prot_bits((fl >> 2 & 1) | (fl & 2) | (fl & 1) << 2)?
         map_file(mut f, mut ram, root, va, mem, img + off, len, bits, share)?
@@ -45,18 +58,18 @@ fn uput(mut f: Frames, mut ram: [u8], root: u64, va: u64, v: u64) fails { Errno 
 }
 
 /// Lay out strings, argc/argv/envp and auxv; returns the initial %rdi. The `len` string bytes at
-/// physical `args` hold argc then envc NUL-terminated strings.
-fn build_stack(mut f: Frames, mut ram: [u8], root: u64, args: u64, len: u64, argc: u64, envc: u64, e: Elf) -> u64 fails { Errno } {
+/// physical `args` hold argc then envc NUL-terminated strings. `at_base` is where the run-time linker sits.
+fn build_stack(mut f: Frames, mut ram: [u8], root: u64, args: u64, len: u64, argc: u64, envc: u64, e: Elf, at_base: u64) -> u64 fails { Errno } {
     remap(mut f, mut ram, root, TRAMP - STACK, TRAMP, RESERVE, prot_bits(3)?)?
     let str = (TRAMP - len) & 0xffff_ffff_ffff_fff0
     ucopy(mut f, mut ram, root, str, args, len, true)?
-    let aux: [u64; 16] = [
-        3, e.phdr, 4, 56, 5, e.phnum, 6, PAGE, 9, e.entry,
+    let aux: [u64; 22] = [
+        3, e.phdr, 4, 56, 5, e.phnum, 6, PAGE, 7, at_base, 8, 0, 9, e.entry, 23, 3, // AT_STACKPROT
         18, if COMPAT_FREEBSD && e.abi == FREEBSD { FBSD_OSREL } else { 0 }, // AT_OSRELDATE
         19, 1, // AT_NCPUS
         0, 0,
     ]
-    let base = (str - (argc + envc + 3 + 16) * 8) & 0xffff_ffff_ffff_fff0
+    let base = (str - (argc + envc + 3 + 22) * 8) & 0xffff_ffff_ffff_fff0
     let at = base
     uput(mut f, mut ram, root, at, argc)?
     let s: u64 = 0
@@ -71,19 +84,38 @@ fn build_stack(mut f: Frames, mut ram: [u8], root: u64, args: u64, len: u64, arg
     base
 }
 
+/// Load `nd` and, for a dynamic FreeBSD program, its run-time linker; returns (entry point, program, stack).
+fn load_program(mut k: Kernel, mut ram: [u8], root: u64, nd: Node, len: u64, argc: u64, envc: u64) -> (u64, Elf, u64) fails { Errno } {
+    let at = pte(mut k.f, mut ram, root, TRAMP, true)?
+    wr(mut ram, at, k.tramp | P | U, 8)
+    let e = load_elf(mut k.f, mut ram, root, nd.base, nd.size, nd.cap == 0, 0x1000_0000)?
+    let entry = e.entry
+    let base: u64 = 0
+    if COMPAT_FREEBSD && e.interp != 0 {
+        let ld = k.nodes[found(fbsd_walk(k, ram, 0, e.interp, e.ilen)?)?]
+        if ld.kind != REG { fail Errno { e: ENOEXEC } }
+        base = 0x7_0000_0000
+        let l = load_elf(mut k.f, mut ram, root, ld.base, ld.size, ld.cap == 0, base)?
+        if l.abi != FREEBSD || l.interp != 0 { fail Errno { e: ENOEXEC } }
+        entry = l.entry
+    }
+    (entry, e, build_stack(mut k.f, mut ram, root, k.args, len, argc, envc, e, base)?)
+}
+
 /// Replace the current process image with file `node`; the arguments are already at `k.args`.
 fn exec(mut k: Kernel, mut ram: [u8], node: u64, len: u64, argc: u64, envc: u64) needs { Hw } fails { Errno } {
     let nd = k.nodes[node]
     if nd.kind != REG { fail Errno { e: EACCES } }
-    let root = frame(mut k.f, mut ram)?
-    wr(mut ram, root + 4088, r64(ram, k.kroot + 4088), 8)
-    let at = pte(mut k.f, mut ram, root, TRAMP, true)?
-    wr(mut ram, at, k.tramp | P | U, 8)
-    let (e, sp) = try {
-        let e = load_elf(mut k.f, mut ram, root, nd.base, nd.size, nd.cap == 0)?
-        (e, build_stack(mut k.f, mut ram, root, k.args, len, argc, envc, e)?)
-    } catch { Errno { e } => { drop_tree(mut k.f, mut ram, root, 4); fail Errno { e } } }
-    let c = k.cur
+    let root = new_root(mut k.f, mut ram, k.kroot)?
+    let (entry, e, sp) = try { load_program(mut k, mut ram, root, nd, len, argc, envc)? }
+        catch { Errno { e } => { drop_tree(mut k.f, mut ram, root, 4); fail Errno { e } } }
+    // the calling thread becomes the whole process
+    let c = me(k)
+    if k.cur != c {
+        k.procs[c].mask = k.procs[k.cur].mask
+        k.cur = c
+    }
+    for i in 0..NPROC { if i != c && k.procs[i].state != 0 && k.procs[i].lead == c { k.procs[i].state = 0 } }
     let old = k.procs[c].root
     k.procs[c].root = root
     k.procs[c].abi = e.abi
@@ -102,7 +134,7 @@ fn exec(mut k: Kernel, mut ram: [u8], node: u64, len: u64, argc: u64, envc: u64)
     std.slice.fill(mut k.tf, 0u64)
     k.tf[RDI] = sp
     k.tf[RSP] = sp - 8 // (sp & 15) == 8 at _start, as after a call
-    k.tf[RIP] = e.entry
+    k.tf[RIP] = entry
     k.tf[CS] = 0x23
     k.tf[SS] = 0x1b
     k.tf[RFLAGS] = 2

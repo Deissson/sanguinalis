@@ -10,7 +10,10 @@ const NONE: u64 = 0xffff
 const DEV_NULL: u64 = 0
 const DEV_ZERO: u64 = 1
 const DEV_RANDOM: u64 = 2
-const DEV_CONSOLE: u64 = 3
+const DEV_PTMX: u64 = 3
+const DEV_CTTY: u64 = 4
+const DEV_TTY: u64 = 8  // + line: console, then pty slaves
+const DEV_PTM: u64 = 16 // + line: pty masters
 
 /// Path resolution result: the node (or NONE), its directory, and where its name sits in the path.
 @derive(Copy) struct Walk { node: u64, dir: u64, at: u64, len: u64 }
@@ -62,7 +65,7 @@ fn mknode(mut nodes: [Node], dir: u64, name: [u8], kind: u64, base: u64, size: u
 
 /// Boot image (scripts/mkramfs.py): u64 count, then 128-byte entries { path[112], offset, size },
 /// directories first with size == !0; file data is page-aligned so ELF text can be mapped in place.
-fn mount(mut nodes: [Node], ram: [u8], img: u64) fails { Errno } {
+fn mount(mut nodes: [Node], ram: [u8], img: u64) -> u64 fails { Errno } {
     nodes[0].kind = DIR
     for i in 0..r64(ram, img) {
         let at = img + 64 + i * 128
@@ -74,13 +77,17 @@ fn mount(mut nodes: [Node], ram: [u8], img: u64) fails { Errno } {
         mknode(mut nodes, w.dir, ram[at + w.at..at + w.at + w.len], if dir { DIR } else { REG },
             img + r64(ram, at + 112), if dir { 0 } else { size })?
     }
+    // device nodes sit in table order, so node == first + base
     let dev = mknode(mut nodes, 0, b"dev", DIR, 0, 0)?
-    mknode(mut nodes, dev, b"null", CHR, DEV_NULL, 0)?
-    mknode(mut nodes, dev, b"zero", CHR, DEV_ZERO, 0)?
-    mknode(mut nodes, dev, b"random", CHR, DEV_RANDOM, 0)?
-    mknode(mut nodes, dev, b"urandom", CHR, DEV_RANDOM, 0)?
-    mknode(mut nodes, dev, b"console", CHR, DEV_CONSOLE, 0)?
-    let _ =     mknode(mut nodes, dev, b"tty", CHR, DEV_CONSOLE, 0)?
+    let pts = mknode(mut nodes, dev, b"pts", DIR, 0, 0)?
+    let first: u64 = 0
+    for b in 0..DEV_PTM + NTTY {
+        let name: [u8] = match b { 0 => b"null", 1 => b"zero", 2 => b"random", 3 => b"ptmx", 4 => b"tty", 5 => b"urandom", 8 => b"console", _ => b"" }
+        let n = if b > DEV_TTY && b < DEV_TTY + NTTY { mknode(mut nodes, pts, [(48 + b - DEV_TTY).to_u8()], CHR, b, 0)? }
+            else { mknode(mut nodes, if name.len() == 0 { NONE } else { dev }, name, CHR, b, 0)? }
+        if b == 0 { first = n }
+    }
+    first
 }
 
 /// Not cryptographic: xorshift64 seeded from the TSC.
@@ -94,6 +101,12 @@ fn rnd(mut s: u64) -> u64 {
 /// Is some open file still using `node` in access mode `mode` (0 read, 1 write)?
 fn has_end(files: [File], node: u64, mode: u64) -> bool {
     for f in files { if f.refs != 0 && f.node == node && f.mode & 3 == mode { return true } }
+    false
+}
+
+/// Is any open file on `node`?
+fn node_open(k: Kernel, node: u64) -> bool {
+    for i in 0..NFILE { if k.files[i].refs != 0 && k.files[i].node == node { return true } }
     false
 }
 
@@ -127,21 +140,14 @@ fn node_io(mut k: Kernel, mut ram: [u8], fi: u64, pa: u64, n: u64, out: bool) ->
         }
         k.files[fi].pos = pos + m
     } else if nd.kind == CHR {
-        if out {
-            if nd.base == DEV_CONSOLE { puts(ram[pa..pa + n]) }
-        } else if nd.base == DEV_CONSOLE {
-            m = 0
-            while m < n {
-                let c = Hw.getc()
-                if c < 0 { if m == 0 { fail Errno { e: BLOCK } }; break }
-                if c == 4 { break }
-                ram[pa + m] = if c == 13 { 10 } else { c.to_u8() }
-                m = m + 1
-                if ram[pa + m - 1] == 10 { break }
-            }
-        } else if nd.base == DEV_NULL { m = 0 } else {
-            for j in 0..n { ram[pa + j] = if nd.base == DEV_ZERO { 0 } else { rnd(mut k.rng).to_u8() } }
+        if nd.base >= DEV_TTY {
+            let master = nd.base >= DEV_PTM
+            let line = nd.base - (if master { DEV_PTM } else { DEV_TTY })
+            return if out { tty_write(mut k, mut ram, line, pa, n, master)? } else { tty_read(mut k, mut ram, line, pa, n, master)? }
         }
+        if out { return n }
+        if nd.base == DEV_NULL { return 0 }
+        for j in 0..n { ram[pa + j] = if nd.base == DEV_ZERO { 0 } else { rnd(mut k.rng).to_u8() } }
     } else if nd.kind == FIFO {
         // ring offset of the next byte to write or read, and how much can move now
         let at = (if out { nd.size } else { nd.cap }) & 4095
@@ -171,4 +177,9 @@ fn file_close(mut k: Kernel, mut ram: [u8], fi: u64) {
         release(mut k.f, mut ram, k.nodes[i].base)
         k.nodes[i].kind = 0
     }
+    if COMPAT_FREEBSD && k.files[fi].refs == 0 && k.nodes[i].kind == KQ {
+        release(mut k.f, mut ram, k.nodes[i].base)
+        k.nodes[i].kind = 0
+    }
+    if k.files[fi].refs == 0 && k.nodes[i].kind == CHR && k.nodes[i].base > DEV_TTY { tty_closed(mut k, mut ram, k.nodes[i].base % 8) }
 }

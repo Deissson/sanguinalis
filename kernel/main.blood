@@ -25,16 +25,22 @@ fn boot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64, kroot: u64) nee
     puts(b" ramfs ")
     num(b.initrd_len, 16)
     puts(b"\n")
-    k.f = Frames { next: free_from, end: b.end, free: 0 }
+    add_region(mut k.f, free_from, b.end)
+    init_refs(mut k.f, mut ram, b.end)?
     k.kroot = kroot
+    k.tsc0 = Hw.tsc()
+    k.mhz = 1000
     k.rng = Hw.tsc() | 1
     k.args = bump(mut k.f, ARGS / PAGE)?
     k.scratch = frame(mut k.f, mut ram)?
     k.tramp = frame(mut k.f, mut ram)?
     for i in 0..SIGCODE.len() { ram[k.tramp + i] = SIGCODE[i] }
-    mount(mut k.nodes, ram, b.initrd)?
+    k.devs = mount(mut k.nodes, ram, b.initrd)?
+    tty_open(mut k, mut ram, 0)?
+    k.ttys[0].pgrp = 1
     k.pids = 1
     k.procs[0].pid = 1
+    k.procs[0].pgid = 1
     k.procs[0].state = RUN
     // the command line is init's argv
     let argc: u64 = 1
@@ -65,24 +71,32 @@ fn trap(mut k: Kernel, mut ram: [u8]) needs { Hw } {
     let vec = k.tf[VEC]
     if vec == 0x80 {
         // native: rax = value or -errno. FreeBSD: carry clear + value, or carry set + errno.
-        let fbsd = COMPAT_FREEBSD && k.procs[k.cur].abi == FREEBSD
+        let fbsd = COMPAT_FREEBSD && k.procs[me(k)].abi == FREEBSD
+        k.procs[k.cur].blk = 0
         let (cf, v) = try { (0u64, if fbsd { fbsd_syscall(mut k, mut ram)? } else { native_syscall(mut k, mut ram)? }) }
             catch { Errno { e } => (1u64, e) }
         if cf != 0 && v == BLOCK {
-            k.tf[RIP] = k.tf[RIP] - 2 // back onto the syscall instruction
-            resched(mut k)
-        } else if cf == 0 || v != JUSTRETURN {
+            k.tf[RIP] = k.tf[RIP].wrapping_sub(2) // back onto the syscall instruction
+            k.procs[k.cur].blk = 1
+            k.stalled = k.stalled + 1
+            resched(mut k, mut ram)
+        } else {
+            k.stalled = 0
+            k.procs[k.cur].wake = 0
+        }
+        if cf == 0 || v != JUSTRETURN && v != BLOCK {
             k.tf[RAX] = if fbsd || cf == 0 { v } else { 0u64.wrapping_sub(v) }
             if fbsd { k.tf[RFLAGS] = k.tf[RFLAGS] & 0xffff_fffe | cf }
         }
-    } else if vec == 14 && k.tf[ERR] & 1 == 0 {
-        // not-present: materialise a lazy page, else SIGSEGV
-        try { let _ = user_pa(mut k.f, mut ram, k.procs[k.cur].root, Hw.cr2(), k.tf[ERR] & 2 != 0)? }
+    } else if vec == 14 && (k.tf[ERR] & 1 == 0 || k.tf[ERR] & 2 != 0) {
+        // materialise a lazy page or break copy-on-write, else SIGSEGV
+        try { let _ = user_pa(mut k.f, mut ram, k.procs[me(k)].root, Hw.cr2(), k.tf[ERR] & 2 != 0)? }
         catch { _ => fault(mut k, mut ram, 11) }
     } else {
         fault(mut k, mut ram, match vec { 0 | 16 | 19 => 8, 1 | 3 => 5, 6 => 4, 14 => 11, _ => 10 })
     }
     signals(mut k, mut ram)
+    if k.f.flush != 0 { k.f.flush = 0; Hw.cr3(k.procs[me(k)].root) }
 }
 
 @c_fn("kpanic", signal_safe: true)
@@ -100,13 +114,16 @@ fn panic(vec: u32, pc: u64) needs { Hw } {
 fn new_kernel() -> Kernel {
     let sig = Sig { h: 0, flags: 0, mask: 0 }
     let p = Proc {
-        tf: [0; 22], fpu: [0; 512], fs: 0, state: 0, pid: 0, ppid: 0, status: 0, abi: 0, root: 0, brk0: 0, brk: 0,
-        mtop: 0, cwd: 0, cloexec: 0, pend: 0, mask: 0, omask: 0, susp: 0, fds: [0; 24], sig: [sig; 32],
+        tf: [0; 22], fpu: [0; 512], fs: 0, state: 0, pid: 0, wake: 0, blk: 0, pend: 0, mask: 0, omask: 0, susp: 0, lead: 0,
+        ppid: 0, pgid: 0, ctty: 0, status: 0, abi: 0, root: 0, brk0: 0, brk: 0, mtop: 0, cwd: 0, cloexec: 0,
+        fds: [0; 32], sig: [sig; 32],
     }
+    let t = Tty { t: [0; 48], buf: 0, ir: 0, ic: 0, iw: 0, or: 0, ow: 0, eof: 0, pgrp: 0, ws: 0, used: 0 }
     Kernel {
-        tf: [0; 22], procs: [p; 16], files: [File { refs: 0, node: 0, mode: 0, pos: 0 }; 64],
-        nodes: [Node { kind: 0, parent: 0, base: 0, size: 0, cap: 0, len: 0, name: [0; 64] }; 96],
-        f: Frames { next: 0, end: 0, free: 0 }, cur: 0, pids: 0, kroot: 0, scratch: 0, args: 0, tramp: 0, rng: 0,
+        tf: [0; 22], procs: [p; 32], files: [File { refs: 0, node: 0, mode: 0, pos: 0 }; 128],
+        nodes: [Node { kind: 0, parent: 0, base: 0, size: 0, cap: 0, len: 0, name: [0; 64] }; 256],
+        ttys: [t; 5],
+        f: no_frames(), cur: 0, pids: 0, kroot: 0, scratch: 0, args: 0, tramp: 0, rng: 0, devs: 0, stalled: 0, tsc0: 0, mhz: 1000,
     }
 }
 

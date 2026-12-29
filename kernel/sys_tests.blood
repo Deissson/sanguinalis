@@ -19,6 +19,7 @@ layer FakeHw(): Hw, Tap {
     fn fpu_save(mut area: [u8]) { area[0] = 1 }
     fn fpu_load(area: [u8]) { let _ = area[0] }
     fn tsc() -> u64 { 5_000_000_007 }
+    fn idle() { }
     fn cr2() -> u64 { std.sync.Shared.with_mutex<Machine, u64>(m, |mut s: Machine| { s.cr2 }) }
     fn out() -> Vec<u8> { std.sync.Shared.with_mutex<Machine, Vec<u8>>(m, |mut s: Machine| { std.mem.take(mut s.out) }) }
     fn feed(d: [u8]) { std.sync.Shared.with_mutex<Machine, ()>(m, |mut s: Machine| { s.input = d.to_vec() }) }
@@ -176,9 +177,11 @@ test "load_elf survives corrupted headers" (seed: u64) {
             let v = if t_pick(mut s, 2) == 0 { edge[t_pick(mut s, 7)] } else { t_pick(mut s, 256) }
             wr(mut ram, at + 16 + t_pick(mut s, 160), v, 1 + t_pick(mut s, 8))
         }
-        let f = Frames { next: 0x20000, end: 0x80000, free: 0 }
+        let f = no_frames()
+        add_region(mut f, 0x20000, 0x80000)
+        init_refs(mut f, mut ram, RAMSZ)?
         let root = frame(mut f, mut ram)?
-        if (try load_elf(mut f, mut ram, root, at, 0x1008, true)) is .Ok(_) { loaded += 1 }
+        if (try load_elf(mut f, mut ram, root, at, 0x1008, true, 0)) is .Ok(_) { loaded += 1 }
     }
     assert loaded > 0 && loaded < 2000
 }

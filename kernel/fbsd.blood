@@ -46,7 +46,7 @@ fn fbsd_sysctl(mut k: Kernel, mut ram: [u8], a: [u64; 6]) fails { Errno } {
 
 fn fbsd_fcntl(mut k: Kernel, fd: u64, cmd: u64, arg: u64) -> u64 fails { Errno } {
     let fi = fd_file(k, fd)?
-    let c = k.cur
+    let c = me(k)
     let bit: u64 = 1 << fd
     match cmd {
         0 | 17 => return fd_new(mut k, fi, arg, cmd == 17)?, // F_DUPFD[_CLOEXEC]
@@ -90,6 +90,15 @@ const SIGFRAME: u64 = 976
 fn fbsd_sendsig(mut k: Kernel, mut ram: [u8], i: u64, s: Sig) needs { Hw } fails { Errno } {
     let c = k.cur
     let t = k.scratch
+    if k.procs[c].blk != 0 { // the signal interrupts a parked call: EINTR unless it may restart
+        k.procs[c].blk = 0
+        if s.flags & 2 == 0 || k.procs[c].wake != 0 {
+            k.tf[RIP] = k.tf[RIP] + 2
+            k.tf[RAX] = EINTR
+            k.tf[RFLAGS] = k.tf[RFLAGS] | 1
+            k.procs[c].wake = 0
+        }
+    }
     std.slice.fill(mut ram[t..t + SIGFRAME], 0u8)
     wr(mut ram, t, s.h, 8)
     wr(mut ram, t + 16, if k.procs[c].susp != 0 { k.procs[c].omask } else { k.procs[c].mask }, 8)
@@ -103,7 +112,7 @@ fn fbsd_sendsig(mut k: Kernel, mut ram: [u8], i: u64, s: Sig) needs { Hw } fails
     wr(mut ram, t + 896, i + 1, 8)
     if k.tf[RSP] < 0x1000 || k.tf[RSP] >= UMAX { fail Errno { e: EFAULT } }
     let sp = (k.tf[RSP] - 128 - SIGFRAME) & 0xffff_ffff_ffff_fff0
-    ucopy(mut k.f, mut ram, k.procs[c].root, sp, t, SIGFRAME, true)?
+    ucopy(mut k.f, mut ram, k.procs[me(k)].root, sp, t, SIGFRAME, true)?
     k.tf[RDI] = i + 1
     k.tf[RSI] = if s.flags & 64 != 0 { sp + 896 } else { 0 }
     k.tf[RDX] = sp + 16
@@ -111,14 +120,14 @@ fn fbsd_sendsig(mut k: Kernel, mut ram: [u8], i: u64, s: Sig) needs { Hw } fails
     k.tf[RIP] = TRAMP
     k.procs[c].mask = k.procs[c].mask | s.mask | (if s.flags & 16 != 0 { 0 } else { 1 << i })
     k.procs[c].susp = 0
-    if s.flags & 4 != 0 { k.procs[c].sig[i].h = 0 }
+    if s.flags & 4 != 0 { k.procs[me(k)].sig[i].h = 0 }
 }
 
 /// sigreturn(2): restore the context a handler was given, forcing user segments and safe flags.
 fn fbsd_sigreturn(mut k: Kernel, mut ram: [u8], uc: u64) needs { Hw } fails { Errno } {
     let c = k.cur
     let t = k.scratch + 16
-    ucopy(mut k.f, mut ram, k.procs[c].root, uc, t, 880, false)?
+    ucopy(mut k.f, mut ram, k.procs[me(k)].root, uc, t, 880, false)?
     if r64(ram, t + 176) >= UMAX { fail Errno { e: EINVAL } }
     k.procs[c].mask = r64(ram, t) & UNBLOCKABLE
     for j in 0..15u64 { k.tf[MC[j].to_u64()] = r64(ram, t + 24 + j * 8) }
@@ -135,12 +144,13 @@ const UNBLOCKABLE: u64 = 0xffff_ffff_fffe_feff
 /// Dispatch. The number is in rax; an error returns with carry set and the errno in rax.
 @inline(never) fn fbsd_syscall(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errno } {
     let nr = k.tf[RAX]
-    let a: [u64; 6] = [k.tf[RDI], k.tf[RSI], k.tf[RDX], k.tf[7], k.tf[9], k.tf[8]]
+    let a: [u64; 6] = [k.tf[RDI], k.tf[RSI], k.tf[RDX], k.tf[R10], k.tf[R8], k.tf[R9]]
     if nr == 0 || nr == 198 { // syscall(2), __syscall(2): number first, sixth argument on the stack
         nr = a[0]
         a = [a[1], a[2], a[3], a[4], a[5], uget(mut k, mut ram, k.tf[RSP], 8) ?? 0]
     }
-    let c = k.cur
+    let c = me(k)
+    let t = k.cur
     let root = k.procs[c].root
     match nr {
         1 => { exit(mut k, mut ram, (a[0] & 255) << 8); fail Errno { e: JUSTRETURN } }
@@ -161,15 +171,27 @@ const UNBLOCKABLE: u64 = 0xffff_ffff_fffe_feff
             if new > old { remap(mut k.f, mut ram, root, old, new, RESERVE, prot_bits(3)?)? }
             else { remap(mut k.f, mut ram, root, new, old, UNMAP, 0)? }
             k.procs[c].brk = new
-            Hw.cr3(root)
             return end
         }
         20 => return k.procs[c].pid,
         39 => return k.procs[c].ppid,
         24 | 25 | 43 | 47 | 75 | 253 => {} // uid/gid 0, madvise, issetugid
+        41 => return fd_new(mut k, fd_file(k, a[0])?, 0, false)?,
+        49 => { // getlogin
+            if a[1] < 5 { fail Errno { e: ERANGE } }
+            given(mut k, mut ram, a[0], 0x746f6f72, 5)?
+        }
+        53 => { // sigaltstack: queries see it disabled; handlers always run on the current stack
+            if a[1] != 0 { wr(mut ram, k.scratch, 0, 8); wr(mut ram, k.scratch + 8, 0, 8); wr(mut ram, k.scratch + 16, 4, 8); give(mut k, mut ram, a[1], 24)? }
+        }
+        60 => return 0o22, // umask: modes are not stored
+        81 => return k.procs[c].pgid,
+        82 => setpgid(mut k, a[0], a[1])?,
+        147 => { k.procs[c].pgid = k.procs[c].pid; return k.procs[c].pid } // setsid: sessions are not tracked
+        207 | 310 => return k.procs[find_pid(k, a[0])?].pgid,
         33 | 489 => { let _ = found(path(mut k, mut ram, if nr == 33 { AT_FDCWD } else { a[0] }, a[if nr == 33 { 0u64 } else { 1 }])?)? }
         37 => kill(mut k, a[0], a[1])?,
-        54 => { let _ = fd_file(k, a[0])?; fail Errno { e: ENOTTY } }
+        54 => ctl(mut k, mut ram, a[0], a[1], a[2])?,
         58 => { let _ = found(path(mut k, mut ram, AT_FDCWD, a[0])?)?; fail Errno { e: EINVAL } } // no symlinks
         59 => { execve(mut k, mut ram, a)?; fail Errno { e: JUSTRETURN } }
         73 => mchange(mut k, mut ram, a[0], a[1], UNMAP, 0)?,
@@ -183,27 +205,64 @@ const UNBLOCKABLE: u64 = 0xffff_ffff_fffe_feff
             Hw.set_fsbase(v)
         }
         202 => fbsd_sysctl(mut k, mut ram, a)?,
-        232 => { // clock_gettime: uptime from the TSC, taken as 1 GHz
-            let t = Hw.tsc()
-            wr(mut ram, k.scratch, t / 1_000_000_000, 8)
-            wr(mut ram, k.scratch + 8, t % 1_000_000_000, 8)
+        116 => if a[0] != 0 { let v = now(k); fbsd_put_time(mut k, mut ram, a[0], v, 1000)? },
+        232 => { let v = now(k); fbsd_put_time(mut k, mut ram, a[1], v, 1)? } // every clock is time since boot
+        234 => if a[1] != 0 { fbsd_put_time(mut k, mut ram, a[1], 1, 1)? },
+        240 => { let v = fbsd_time(mut k, mut ram, a[0])?; sleep(mut k, v)? }
+        244 => {
+            let v = fbsd_time(mut k, mut ram, a[2])?
+            if a[1] & 1 != 0 { v = v.saturating_sub(now(k)) } // TIMER_ABSTIME
+            sleep(mut k, v)?
+        }
+        93 => {
+            let ns = if a[4] == 0 { std.u64.MAX } else { uget(mut k, mut ram, a[4], 0)? % (1 << 33) * 1_000_000_000 + uget(mut k, mut ram, a[4], 8)? % 1_000_000 * 1000 }
+            return fbsd_select(mut k, mut ram, a[0], [a[1], a[2], a[3]], ns)?
+        }
+        522 => { let ns = fbsd_time(mut k, mut ram, a[4])?; return fbsd_select(mut k, mut ram, a[0], [a[1], a[2], a[3]], ns)? }
+        209 => return poll(mut k, mut ram, a[0], a[1], ms_ns(a[2]))?,
+        545 => { let ns = fbsd_time(mut k, mut ram, a[2])?; return poll(mut k, mut ram, a[0], a[1], ns)? }
+        362 => return fbsd_kqueue(mut k, mut ram)?,
+        560 => return fbsd_kevent(mut k, mut ram, a)?,
+        194 => { // getrlimit: descriptors and stack have limits, the rest is unlimited
+            let v: u64 = match a[0] { 8 => NFD, 3 => STACK, _ => 0x7fff_ffff_ffff_ffff }
+            wr(mut ram, k.scratch, v, 8)
+            wr(mut ram, k.scratch + 8, v, 8)
             give(mut k, mut ram, a[1], 16)?
         }
+        432 => given(mut k, mut ram, a[0], k.procs[t].pid, 8)?, // thr_self
+        475 | 476 => { // pread, pwrite
+            let fi = fd_file(k, a[0])?
+            if k.nodes[k.files[fi].node].kind == FIFO { fail Errno { e: ESPIPE } }
+            let old = k.files[fi].pos
+            k.files[fi].pos = std.num.min(a[3], UMAX)
+            let r = try { (0u64, rw(mut k, mut ram, fi, a[1], a[2], nr == 476)?) } catch { Errno { e } => (1u64, e) }
+            k.files[fi].pos = old
+            if r.0 != 0 { fail Errno { e: r.1 } }
+            return r.1
+        }
+        487 => { // cpuset_getaffinity: one CPU
+            if a[3] < 8 { fail Errno { e: ERANGE } }
+            for w in 0..std.num.min(a[3], 128) / 8 { given(mut k, mut ram, a[4] + w * 8, if w == 0 { 1 } else { 0 }, 8)? }
+        }
+        504 => return pty_new(mut k, mut ram, a[0])?, // posix_openpt
         326 => getcwd(mut k, mut ram, a[0], a[1])?,
         340 => {
-            let old = k.procs[c].mask
+            let old = k.procs[t].mask
             if a[1] != 0 {
                 let m = uget(mut k, mut ram, a[1], 0)?
-                k.procs[c].mask = (match a[0] { 1 => old | m, 2 => old & (m ^ std.u64.MAX), _ => m }) & UNBLOCKABLE
+                k.procs[t].mask = (match a[0] { 1 => old | m, 2 => old & (m ^ std.u64.MAX), _ => m }) & UNBLOCKABLE
             }
             if a[2] != 0 { std.slice.fill(mut ram[k.scratch..k.scratch + 16], 0u8); wr(mut ram, k.scratch, old, 8); give(mut k, mut ram, a[2], 16)? }
         }
         341 => { // sigsuspend
             let m = uget(mut k, mut ram, a[0], 0)? & UNBLOCKABLE
-            if k.procs[c].pend & (m ^ std.u64.MAX) == 0 { fail Errno { e: BLOCK } }
-            k.procs[c].omask = k.procs[c].mask
-            k.procs[c].susp = 1
-            k.procs[c].mask = m
+            if k.procs[t].pend & (m ^ std.u64.MAX) == 0 && k.procs[c].pend & (m ^ std.u64.MAX) == 0 {
+                k.procs[t].wake = 1 // never restarted by a handler
+                fail Errno { e: BLOCK }
+            }
+            k.procs[t].omask = k.procs[t].mask
+            k.procs[t].susp = 1
+            k.procs[t].mask = m
             fail Errno { e: EINTR }
         }
         416 => {
@@ -222,7 +281,7 @@ const UNBLOCKABLE: u64 = 0xffff_ffff_fffe_feff
             }
         }
         417 => { fbsd_sigreturn(mut k, mut ram, a[0])?; fail Errno { e: JUSTRETURN } }
-        477 => { let va = mmap(mut k, mut ram, a)?; Hw.cr3(root); return va }
+        477 => return mmap(mut k, mut ram, a)?,
         478 => return seek(mut k, a[0], a[1], a[2])?,
         542 => pipe(mut k, mut ram, a[0], a[1])?,
         551 | 552 => {

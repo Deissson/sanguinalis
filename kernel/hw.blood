@@ -12,6 +12,7 @@ service Hw {
     fn fpu_load(area: [u8])
     fn tsc() -> u64
     fn cr2() -> u64
+    fn idle()
 }
 
 extern service Asm {
@@ -25,6 +26,7 @@ extern service Asm {
     fn fpu_load(@ptr area: [u8]) = "hw_fpu_load";
     fn tsc() -> u64 = "hw_tsc";
     fn cr2() -> u64 = "hw_cr2";
+    fn idle() = "hw_idle";
 }
 
 /// The real machine: forwards to boot.S and compiles away.
@@ -39,6 +41,7 @@ layer Metal: Hw needs { Asm } {
     fn fpu_load(area: [u8]) { Asm.fpu_load(area) }
     fn tsc() -> u64 { Asm.tsc() }
     fn cr2() -> u64 { Asm.cr2() }
+    fn idle() { Asm.idle() }
 }
 
 fn puts(s: [u8]) needs { Hw } { for c in s { Hw.putc(c) } }

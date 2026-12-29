@@ -1,10 +1,10 @@
 /// All kernel state: one zero-initialised struct handed to the entry points by boot.S.
 namespace kernel
 
-const NPROC: u64 = 16
-const NFD: u64 = 24
-const NFILE: u64 = 64
-const NNODE: u64 = 96
+const NPROC: u64 = 32
+const NFD: u64 = 32
+const NFILE: u64 = 128
+const NNODE: u64 = 256
 
 // Trap-frame word indexes (boot.S push order).
 const RBP: u64 = 4
@@ -32,29 +32,36 @@ const FREEBSD: u64 = 9
 
 @derive(Copy) @repr(C) struct Sig { h: u64, flags: u64, mask: u64 }
 
-/// Process + its single thread control block (`tf`, `fpu`, `fs`).
+/// A thread, and, when `lead` is its own index, the process it leads. Everything below `lead` is per
+/// process and is reached through `me(k)`.
 @derive(Copy) @repr(C) @align(16) struct Proc {
     tf: [u64; 22]
     fpu: [u8; 512]
     fs: u64
     state: u64
-    pid: u64
+    pid: u64   // thread id; a leader's is the process id
+    wake: u64  // deadline of the current timed call, 0 when none
+    blk: u64   // parked: the call will be restarted
+    pend: u64
+    mask: u64
+    omask: u64 // sigsuspend: the mask to restore, valid while `susp` is set
+    susp: u64
+    lead: u64
     ppid: u64
+    pgid: u64
+    ctty: u64
     status: u64
-    abi: u64 // NATIVE or FREEBSD, from the ELF brand
+    abi: u64   // NATIVE or FREEBSD, from the ELF brand
     root: u64
     brk0: u64
     brk: u64
     mtop: u64
     cwd: u64
     cloexec: u64
-    pend: u64
-    mask: u64
-    omask: u64 // sigsuspend: the mask to restore, valid while `susp` is set
-    susp: u64
-    fds: [u8; 24] // open-file index + 1; 0 is closed
+    fds: [u8; 32] // open-file index + 1; 0 is closed
     sig: [Sig; 32]
 }
+fn me(k: Kernel) -> u64 { k.procs[k.cur].lead }
 
 /// Open-file description. `refs == 0` is a free slot.
 @derive(Copy) @repr(C) struct File { refs: u64, node: u64, mode: u64, pos: u64 }
@@ -66,9 +73,10 @@ const FREEBSD: u64 = 9
 
 @repr(C) struct Kernel {
     tf: [u64; 22]
-    procs: [Proc; 16]
-    files: [File; 64]
-    nodes: [Node; 96]
+    procs: [Proc; 32]
+    files: [File; 128]
+    nodes: [Node; 256]
+    ttys: [Tty; 5]
     f: Frames
     cur: u64
     pids: u64
@@ -77,6 +85,10 @@ const FREEBSD: u64 = 9
     args: u64    // ARGS bytes of exec strings
     tramp: u64   // signal trampoline frame, mapped R-X in every process
     rng: u64
+    devs: u64    // node index of the first device: node == devs + Node.base
+    stalled: u64 // calls that blocked since anything last made progress
+    tsc0: u64
+    mhz: u64     // TSC ticks per microsecond
 }
 const PATH: u64 = 3072
 const ARGS: u64 = 65536

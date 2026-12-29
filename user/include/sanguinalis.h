@@ -49,6 +49,9 @@ enum { WNOHANG = 1 };
 #define WEXITSTATUS(s) ((s) >> 8 & 255)
 #define WTERMSIG(s) ((s) & 127)
 pid_t getpid(void);
+int setpgid(pid_t, pid_t);
+struct sysinfo { uint64_t ram, used, uptime, procs; }; /* bytes, bytes, ns, count */
+int sysinfo(struct sysinfo *);
 int kill(pid_t, int);
 _Noreturn void _exit(int);
 _Noreturn void exit(int);
@@ -58,6 +61,20 @@ enum { POLLIN = 1, POLLOUT = 4, POLLHUP = 16 };
 struct pollfd { int fd; short events, revents; };
 int poll(struct pollfd *, unsigned, int ms);
 int ioctl(int, unsigned long, ...);
+/* terminals: struct termios is iflag, oflag, cflag, lflag, cc[20], ispeed, ospeed */
+struct termios { uint32_t iflag, oflag, cflag, lflag; uint8_t cc[20]; uint32_t ispeed, ospeed; };
+struct winsize { uint16_t row, col, xpixel, ypixel; };
+enum { ECHO = 8, ISIG = 0x80, ICANON = 0x100 };
+#define TIOCGETA 0x402c7413ul
+#define TIOCSETA 0x802c7414ul
+#define TIOCGWINSZ 0x40087468ul
+#define TIOCSWINSZ 0x80087467ul
+#define TIOCGPGRP 0x40047477ul
+#define TIOCSPGRP 0x80047476ul
+#define TIOCSCTTY 0x20007461ul
+#define TIOCGPTN 0x4004740ful
+#define FIONREAD 0x4004667ful
+#define FIONBIO 0x8004667eul
 enum { RB_AUTOBOOT, RB_POWEROFF };
 int reboot(int);
 

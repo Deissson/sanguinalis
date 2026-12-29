@@ -1,0 +1,4 @@
+cd /etc; /bin/pwd | cat
+echo "dyn $((6*7))"
+export PWD; /usr/bin/env
+exit 5

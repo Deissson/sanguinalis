@@ -41,6 +41,8 @@ pid_t getpid(void) { return S(getpid, 0, 0, 0, 0, 0, 0); }
 int kill(pid_t p, int s) { return S(kill, p, s, 0, 0, 0, 0); }
 uint64_t nanotime(void) { return S(clock, 0, 0, 0, 0, 0, 0); }
 int nanosleep_ns(uint64_t ns) { return S(sleep, ns, 0, 0, 0, 0, 0); }
+int setpgid(pid_t p, pid_t g) { return S(setpgid, p, g, 0, 0, 0, 0); }
+int sysinfo(struct sysinfo *i) { return S(info, i, 0, 0, 0, 0, 0); }
 int poll(struct pollfd *p, unsigned n, int ms) { return S(poll, p, n, ms, 0, 0, 0); }
 int reboot(int how) { return S(power, how, 0, 0, 0, 0, 0); }
 void *mmap(void *a, size_t n, int pr, int fl, int fd, off_t o) { return (void *)S(map, a, n, pr, fl, fd, o); }

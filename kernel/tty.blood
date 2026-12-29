@@ -1,0 +1,179 @@
+/// Terminals: line 0 is the serial console, lines 1..NTTY-1 are pseudo-terminals. `struct termios`, the ioctl
+/// numbers and the line discipline are the BSD ones for both ABIs. A pty's rings share one frame:
+/// input (keyboard to program) in the lower half, output (program to master) in the upper.
+namespace kernel
+
+const NTTY: u64 = 5
+const RING: u64 = 2048
+
+@derive(Copy) @repr(C) struct Tty {
+    t: [u8; 48]   // struct termios: iflag, oflag, cflag, lflag, cc[20], ispeed, ospeed
+    buf: u64      // ring frame; 0 when a pty is free
+    ir: u64       // input: next byte to read, end of the committed part, end
+    ic: u64
+    iw: u64
+    or: u64       // output (pty only)
+    ow: u64
+    eof: u64      // pending end-of-file marks
+    pgrp: u64     // foreground process group
+    ws: u64       // struct winsize
+    used: u64     // the slave side has been opened
+}
+
+const T_INIT: [u32; 11] = [0x2b02, 3, 0x4b00, 0x5cb, 0x7fffff04, 0x08121517, 0x191a1c03, 0x0f161311, 0x00140001, 115200, 115200]
+const ICANON: u64 = 0x100
+const ISIG: u64 = 0x80
+const ECHO: u64 = 8
+
+fn tty_open(mut k: Kernel, mut ram: [u8], i: u64) fails { Errno } {
+    let pa = frame(mut k.f, mut ram)?
+    let t = Tty { t: [0; 48], buf: pa, ir: 0, ic: 0, iw: 0, or: 0, ow: 0, eof: 0, pgrp: 0, ws: 0x0050_0018, used: 0 }
+    for j in 0..11u64 { wr(mut t.t, j * 4, T_INIT[j].to_u64(), 4) }
+    k.ttys[i] = t
+}
+
+/// Open /dev/ptmx: a master on a free line.
+fn pty_new(mut k: Kernel, mut ram: [u8], mode: u64) -> u64 fails { Errno } {
+    for i in 1..NTTY {
+        if k.ttys[i].buf != 0 { continue }
+        tty_open(mut k, mut ram, i)?
+        return fd_open(mut k, k.devs + DEV_PTM + i, mode)?
+    }
+    fail Errno { e: EAGAIN }
+}
+
+fn tty_flag(k: Kernel, i: u64, word: u64) -> u64 { r32(k.ttys[i].t, word * 4) }
+
+/// One byte towards the screen or the master; false when the output ring is full.
+fn tty_put(mut k: Kernel, mut ram: [u8], i: u64, c: u8) -> bool needs { Hw } {
+    let crlf = c == 10 && tty_flag(k, i, 1) & 3 == 3
+    if i == 0 {
+        if crlf { Hw.putc(13) }
+        Hw.putc(c)
+        return true
+    }
+    let t = k.ttys[i]
+    if t.ow - t.or + 2 > RING { return false }
+    if crlf { ram[t.buf + RING + t.ow % RING] = 13; t.ow = t.ow + 1 }
+    ram[t.buf + RING + t.ow % RING] = c
+    k.ttys[i].ow = t.ow + 1
+    true
+}
+
+fn tty_echo(mut k: Kernel, mut ram: [u8], i: u64, s: [u8]) needs { Hw } {
+    if tty_flag(k, i, 3) & ECHO != 0 { for c in s { let _ = tty_put(mut k, mut ram, i, c) } }
+}
+
+/// One byte from the keyboard side, through the line discipline.
+fn tty_input(mut k: Kernel, mut ram: [u8], i: u64, byte: u8) needs { Hw } {
+    let fl = tty_flag(k, i, 3)
+    let c = if byte == 13 && tty_flag(k, i, 0) & 0x100 != 0 { 10u8 } else { byte }
+    let cc = k.ttys[i].t
+    if fl & ISIG != 0 && (c == cc[24] || c == cc[25]) {
+        tty_echo(mut k, mut ram, i, [94, c + 64, 10])
+        k.ttys[i].iw = k.ttys[i].ic
+        let _ = kill_group(mut k, k.ttys[i].pgrp, if c == cc[24] { 2 } else { 3 })
+        return
+    }
+    let t = k.ttys[i]
+    if fl & ICANON != 0 {
+        if c == cc[16] { // end of file: commit a partial line, or mark an empty one
+            if t.iw == t.ic { k.ttys[i].eof = t.eof + 1 } else { k.ttys[i].ic = t.iw }
+            return
+        }
+        if c == cc[19] || c == cc[23] || c == cc[21] { // erase, erase2, kill
+            while t.iw != t.ic {
+                t.iw = t.iw - 1
+                tty_echo(mut k, mut ram, i, b"\x08 \x08")
+                if c != cc[21] { break }
+            }
+            k.ttys[i].iw = t.iw
+            return
+        }
+    }
+    if t.iw - t.ir >= RING { return } // full: drop, as a real line does
+    ram[t.buf + t.iw % RING] = c
+    k.ttys[i].iw = t.iw + 1
+    if fl & ICANON == 0 || c == 10 { k.ttys[i].ic = t.iw + 1 }
+    if c == 10 || c >= 32 || c == 9 { tty_echo(mut k, mut ram, i, [c]) }
+}
+
+/// Read by a program (`master` false) or by the terminal emulator.
+fn tty_read(mut k: Kernel, mut ram: [u8], i: u64, pa: u64, n: u64, master: bool) -> u64 fails { Errno } {
+    let t = k.ttys[i]
+    let m: u64 = 0
+    if master {
+        while m < n && t.or != t.ow { ram[pa + m] = ram[t.buf + RING + t.or % RING]; t.or = t.or + 1; m = m + 1 }
+        k.ttys[i].or = t.or
+        if m == 0 && (t.used == 0 || node_open(k, k.devs + DEV_TTY + i)) { fail Errno { e: BLOCK } }
+        return m
+    }
+    if t.ir == t.ic {
+        if t.eof != 0 { k.ttys[i].eof = t.eof - 1; return 0 }
+        if i != 0 && !node_open(k, k.devs + DEV_PTM + i) { return 0 }
+        if tty_flag(k, i, 3) & ICANON == 0 && t.t[32] == 0 { return 0 } // VMIN = 0
+        fail Errno { e: BLOCK }
+    }
+    while m < n && t.ir != t.ic {
+        let c = ram[t.buf + t.ir % RING]
+        ram[pa + m] = c
+        t.ir = t.ir + 1
+        m = m + 1
+        if c == 10 && tty_flag(k, i, 3) & ICANON != 0 { break }
+    }
+    k.ttys[i].ir = t.ir
+    m
+}
+
+fn tty_write(mut k: Kernel, mut ram: [u8], i: u64, pa: u64, n: u64, master: bool) -> u64 needs { Hw } fails { Errno } {
+    if master {
+        for j in 0..n { tty_input(mut k, mut ram, i, ram[pa + j]) }
+        return n
+    }
+    if i != 0 && !node_open(k, k.devs + DEV_PTM + i) { fail Errno { e: EIO } }
+    let m: u64 = 0
+    while m < n && tty_put(mut k, mut ram, i, ram[pa + m]) { m = m + 1 }
+    if m == 0 && n != 0 { fail Errno { e: BLOCK } }
+    m
+}
+
+/// The last close of a master hangs up its programs; a line is free once both ends are closed.
+fn tty_closed(mut k: Kernel, mut ram: [u8], i: u64) {
+    let m = node_open(k, k.devs + DEV_PTM + i)
+    if i == 0 || k.ttys[i].buf == 0 { return }
+    if !m && k.ttys[i].pgrp != 0 { let _ = kill_group(mut k, k.ttys[i].pgrp, 1); k.ttys[i].pgrp = 0 }
+    if !m && !node_open(k, k.devs + DEV_TTY + i) { release(mut k.f, mut ram, k.ttys[i].buf); k.ttys[i].buf = 0 }
+}
+
+/// Terminal ioctls on line `i`; `arg` is a user pointer or value.
+fn tty_ctl(mut k: Kernel, mut ram: [u8], i: u64, op: u64, arg: u64, master: bool) fails { Errno } {
+    let root = k.procs[me(k)].root
+    let s = k.scratch
+    match op {
+        0x402c7413 => { for j in 0..44u64 { ram[s + j] = k.ttys[i].t[j] }; give(mut k, mut ram, arg, 44)? } // TIOCGETA
+        0x802c7414 | 0x802c7415 | 0x802c7416 => { // TIOCSETA, SETAW, SETAF
+            ucopy(mut k.f, mut ram, root, arg, s, 44, false)?
+            for j in 0..44u64 { k.ttys[i].t[j] = ram[s + j] }
+            if op & 15 == 6 { k.ttys[i].ir = k.ttys[i].iw }
+            k.ttys[i].ic = k.ttys[i].iw
+        }
+        0x40087468 => given(mut k, mut ram, arg, k.ttys[i].ws, 8)?, // TIOCGWINSZ
+        0x80087467 => { // TIOCSWINSZ
+            k.ttys[i].ws = uget(mut k, mut ram, arg, 0)?
+            let _ = kill_group(mut k, k.ttys[i].pgrp, 28)
+        }
+        0x40047477 => given(mut k, mut ram, arg, k.ttys[i].pgrp, 4)?, // TIOCGPGRP
+        0x80047476 => k.ttys[i].pgrp = uget(mut k, mut ram, arg, 0)? & 0xffff_ffff, // TIOCSPGRP
+        0x20007461 => { k.procs[me(k)].ctty = i; k.ttys[i].pgrp = k.procs[me(k)].pgid } // TIOCSCTTY
+        0x4004667f => { let t = k.ttys[i]; given(mut k, mut ram, arg, if master { t.ow - t.or } else { t.ic - t.ir }, 4)? } // FIONREAD
+        0x4004740f => given(mut k, mut ram, arg, i, 4)?, // TIOCGPTN
+        0x2000745e => {} // TIOCDRAIN
+        0x2000741c => if !master { fail Errno { e: ENOTTY } }, // TIOCPTMASTER
+        0x80106678 => { // FIODGNAME: struct { int len; void *buf }; a master goes by its slave's name
+            if uget(mut k, mut ram, arg, 0)? & 0xffff_ffff < 8 { fail Errno { e: EINVAL } }
+            let to = uget(mut k, mut ram, arg, 8)?
+            given(mut k, mut ram, to, if i == 0 { 0x65_6c6f_736e_6f63 } else { 0x30_2f73_7470 + (i << 32) }, 8)? // "console", "pts/N"
+        }
+        _ => fail Errno { e: ENOTTY },
+    }
+}

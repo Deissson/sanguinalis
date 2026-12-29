@@ -4,8 +4,8 @@ set -eu
 . "$(dirname "$0")/env.sh"
 O=$K
 mkdir -p "$O"
-"$R/scripts/config.sh"
-cd "$R/kernel"
+"$R/scripts/config.sh" "$O/kernel"
+cd "$O/kernel"
 blood check
 blood build kernel.main --emit ir -o "$O/ir" >"$O/ir.log" || { cat "$O/ir.log"; exit 1; }
 # Take the shards this export lists (stale ones may linger), minus the hosted entry and runtime.
@@ -23,8 +23,10 @@ for f in $(sed -n 's/^\([0-9]*-[^ ]*\.ll\) [0-9].*/\1/p' "$O/ir/MANIFEST.txt" | 
 done
 llvm-link --suppress-warnings "$@" -o "$O/all.bc"
 opt -passes='internalize,globaldce,default<Oz>,globaldce' -internalize-public-api-list=kboot,ktrap,kpanic "$O/all.bc" -o "$O/kernel.bc"
-llc -O2 -filetype=obj -relocation-model=static -code-model=kernel -function-sections -data-sections \
+llc -O2 -filetype=obj --stack-size-section -relocation-model=static -code-model=kernel -function-sections -data-sections \
 	-mattr=-mmx,-sse,-sse2,-avx,-x87,+soft-float "$O/kernel.bc" -o "$O/kernel.o"
+# The kernel has one 32 KiB stack: refuse any frame over 6 KiB (a table copied by value, usually).
+llvm-readobj --stack-sizes "$O/kernel.o" 2>/dev/null | awk '/Functions:/{f=$2} /^ *Size:/{s=$2; sub("0x","",s); if (length(s) > 4 || (length(s) == 4 && s >= "1800")) {print "stack frame too big: " f " " $2; bad=1}} END{exit bad}' >&2
 clang -c -nostdinc boot.S -o "$O/boot.o"
 # Every blood trap reports through one stub.
 traps=$(llvm-nm -u "$O/kernel.o" | awk '/__blood_trap/{printf " --defsym=%s=blood_trap", $2}')

@@ -264,6 +264,9 @@ fn hw_fpu_load
 fn hw_cr2
 	mov %cr2, %rax
 	ret
+fn hw_idle
+	pause
+	ret
 fn hw_tsc
 	rdtsc
 	shl $32, %rdx
@@ -325,8 +328,8 @@ pt_pdpt: .skip 4096
 pt_pd:	.skip 4096
 pt_low:	.skip 4096
 idt:	.skip 32 * 16
-	.skip 16384
+	.skip 32768
 kstack_top:
 	.balign 64
 	.globl kstate
-kstate:	.skip 0x18000                   /* >= size_of<Kernel>, checked by a host test */
+kstate:	.skip 0x28000                   /* >= size_of<Kernel>, checked by a host test */

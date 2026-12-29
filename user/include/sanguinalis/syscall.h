@@ -7,6 +7,7 @@ enum {
 	SYS_fork, SYS_exec, SYS_wait, SYS_map, SYS_unmap, SYS_protect, SYS_chdir, SYS_getcwd, SYS_getpid, SYS_kill,
 	SYS_clock, SYS_sleep, SYS_poll, SYS_ctl, SYS_mkdir, SYS_unlink, SYS_rename, SYS_sync, SYS_power, SYS_info,
 	SYS_socket, SYS_bind, SYS_listen, SYS_accept, SYS_connect, SYS_sendto, SYS_recvfrom, SYS_sockopt,
+	SYS_setpgid,
 };
 static inline long __syscall(long n, long a, long b, long c, long d, long e, long f)
 {

@@ -63,7 +63,7 @@ int main(void) {
 		if ((c = fork()) != 0) { T("hostile arguments", waitpid(c, &s, 0) == c); continue; }
 			for (unsigned x = 0; x < 9; x++) for (unsigned y = 0; y < 9; y++) for (unsigned z = 0; z < 9; z++) {
 				if ((nrs[i] == 73 || nrs[i] == 74 || nrs[i] == 477) && y && bad[y] > 0 && bad[y] < UINT32_MAX) continue;
-				if (nrs[i] == 37 && bad[x] == 1 ) continue; /* not init */
+				if (nrs[i] == 37 && (int)bad[x] >= -1 && (int)bad[x] <= 1) continue; /* not init, the own group or everyone */
 				syscall(nrs[i], bad[x], bad[y], bad[z], bad[(x + y) % 9], bad[(y + z) % 9], bad[(x + z) % 9]);
 			}
 		_exit(0);

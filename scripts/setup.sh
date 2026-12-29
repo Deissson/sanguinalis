@@ -26,12 +26,16 @@ blob() { # image layer-digest output: official FreeBSD images on Docker Hub
 		python3 -Ic 'import sys,json;print(json.load(sys.stdin)["token"])')" "https://registry-1.docker.io/v2/$1/blobs/sha256:$2" -o "$3"
 	echo "$2  $3" | sha256sum -c
 }
-if [ ! -d freebsd/sysroot/usr/lib ]; then # 15.0 amd64
+# Unmodified files of the 15.0 amd64 release used by the boot image.
+FBSD_FILES="usr/sbin/nologin bin usr/bin/env libexec/ld-elf.so.1 lib/libc.so.7 lib/libsys.so.7 lib/libthr.so.3 lib/libm.so.5
+ lib/libutil.so.10 lib/libedit.so.8 lib/libtinfow.so.9 lib/libgcc_s.so.1"
+if [ ! -d freebsd/sysroot/usr/lib ] || [ ! -e freebsd/rel/libexec/ld-elf.so.1 ]; then
 	blob freebsd/freebsd-notoolchain 61a187f008e6a80d7d6d62af1e5b1f86d514c15ca243c33568f5eb29ff389193 dl/fbsd-base.tgz
 	blob freebsd/freebsd-toolchain 10769504cceb4e7490f1f61d312cb534b232142888ac9d285402b75c075c1c5c dl/fbsd-toolchain.tgz
 	mkdir -p freebsd/rel freebsd/sysroot
-	tar xzf dl/fbsd-base.tgz -C freebsd/rel --no-same-owner usr/sbin/nologin 2>/dev/null
+	tar xzf dl/fbsd-base.tgz -C freebsd/rel --no-same-owner $FBSD_FILES 2>/dev/null
 	tar xzf dl/fbsd-toolchain.tgz -C freebsd/sysroot --no-same-owner usr/include usr/lib 2>/dev/null
+	ln -sfn ../rel/lib freebsd/sysroot/lib # the shared libraries behind usr/lib/*.so
 fi
 if [ ! -d freebsd/src ]; then
 	git clone -q --depth 1 --filter=blob:none --sparse -b release/15.0.0 https://github.com/freebsd/freebsd-src freebsd/src

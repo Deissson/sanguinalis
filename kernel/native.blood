@@ -23,14 +23,28 @@ fn native_syscall(mut k: Kernel, mut ram: [u8]) -> u64 needs { Hw } fails { Errn
         10 => return fork(mut k, mut ram)?,
         11 => { execve(mut k, mut ram, a)?; fail Errno { e: JUSTRETURN } }
         12 => return wait4(mut k, mut ram, a[0], a[1], a[2])?,
-        13 => { let va = mmap(mut k, mut ram, a)?; Hw.cr3(k.procs[k.cur].root); return va }
+        13 => return mmap(mut k, mut ram, a)?,
         14 => mchange(mut k, mut ram, a[0], a[1], UNMAP, 0)?,
         15 => mchange(mut k, mut ram, a[0], a[1], PROTECT, a[2])?,
         16 => { let n = found(path(mut k, mut ram, AT_FDCWD, a[0])?)?; chdir(mut k, n)? }
         17 => getcwd(mut k, mut ram, a[0], a[1])?,
-        18 => return k.procs[k.cur].pid,
+        18 => return k.procs[me(k)].pid,
         19 => kill(mut k, a[0], a[1])?,
-        20 => return Hw.tsc(),
+        20 => return now(k),
+        21 => sleep(mut k, a[0])?,
+        22 => return poll(mut k, mut ram, a[0], a[1], ms_ns(a[2]))?,
+        23 => ctl(mut k, mut ram, a[0], a[1], a[2])?,
+        29 => { // info(struct sysinfo *)
+            let s = k.scratch
+            let procs: u64 = 0
+            for i in 0..NPROC { if k.procs[i].state == RUN && k.procs[i].lead == i { procs = procs + 1 } }
+            wr(mut ram, s, k.f.total * PAGE, 8)
+            wr(mut ram, s + 8, k.f.used * PAGE, 8)
+            wr(mut ram, s + 16, now(k), 8)
+            wr(mut ram, s + 24, procs, 8)
+            give(mut k, mut ram, a[0], 32)?
+        }
+        38 => setpgid(mut k, a[0], a[1])?,
         _ => return nosys(nr)?,
     }
     0

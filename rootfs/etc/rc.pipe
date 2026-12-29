@@ -1,0 +1,5 @@
+echo hello | /static/cat
+/static/ls /
+(exit 3); echo "status $?"
+/bin/nosuch; echo "missing $?"
+exit 0

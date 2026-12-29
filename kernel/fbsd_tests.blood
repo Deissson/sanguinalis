@@ -68,7 +68,7 @@ test "freebsd: console output and ENOSYS trace" {
         t_put(mut k, mut ram, DATA, b"hey\n")?
         assert t_sys(mut k, mut ram, 4, [1, DATA, 4, 0, 0, 0])? == 4
         assert (try t_sys(mut k, mut ram, 999, [0, 0, 0, 0, 0, 0])) is .Err(Errno { e: 78 })
-        assert std.slice.eq(Tap.out(), b"hey\nENOSYS 999\n")
+        assert std.slice.eq(Tap.out(), b"hey\r\nENOSYS 999\n")
     }
 }
 
@@ -173,7 +173,7 @@ test "freebsd: syscalls survive hostile arguments" (seed: u64) {
                 let a: [u64; 6] = [0; 6]
                 for i in 0..6u64 { a[i] = edge[t_pick(mut s, 18)] }
                 let _ = try { t_sys(mut k, mut ram, nrs[t_pick(mut s, 33)], a)? }
-                assert k.tf[RIP] < UMAX && k.tf[CS] == 0x23
+                assert k.tf[RIP].wrapping_add(2) < UMAX + 2 && k.tf[CS] == 0x23 // a parked call sits 2 bytes back
             }
         }
     }
