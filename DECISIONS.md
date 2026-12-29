@@ -9,7 +9,13 @@ Each entry is the simplest reproducible option that met the goal; alternatives a
 5. **Entry points are `@c_fn(signal_safe: true)`.** `@export` wrappers pull in TLS and `setjmp`; signal-safe ones are bare C functions.
 6. **Boot: PVH ELF64 note**, loaded directly by `qemu -kernel`. No bootloader binary; gives memory map, command line and ramfs module in one struct.
 7. **RAM is a slice.** Blood receives physical memory as `mut ram: [u8]` (index = physical address), so page tables, ELF loading and user copies are bounds-checked safe code that host tests run on a `Vec<u8>`. `std.Unsafe` is not used anywhere. The kernel image and RAM have separate virtual windows because Blood traps on overlapping `mut` arguments.
-8. **`Hw` is the only effect.** It is the `extern service` for ports, MSRs, CR3 and FXSAVE; tests provide a fake layer.
+8. **`Hw` is the only effect.** Console, exit, MSRs, CR3, FXSAVE, TSC and CR2. The `Metal` layer forwards to the `extern service Asm` (boot.S); tests provide `FakeHw`, which records output and register state. Memory, VFS and syscalls need no effect of their own because their whole state is passed in as `Kernel` and `ram`.
 9. **Page tables are the VMA list.** Lazy pages are non-present PTEs with a software bit; an `OWN` bit marks process-private frames. This removes a separate region structure and per-frame refcounts. Read-only file pages alias the ramfs image.
 10. **One kernel stack, no kernel threads.** A thread control block is a saved trap frame + FXSAVE area; a switch is a copy done in Blood. Scheduling is cooperative round-robin, and a blocking syscall is restarted (`rip -= 2`) after yielding.
 11. **Fixtures.** `nologin` is the untouched static binary from the 15.0 release image. The release ships `echo`, `ls` and `sh` as dynamic executables only (dynamic linking is a non-goal), so those and `cat` are linked `-static` from the unmodified 15.0 sources against the official 15.0 `libc.a`.
+12. **At most 1 GiB of RAM.** One page directory of 2 MiB pages maps it; more would need more boot tables for no benefit to the goal. Memory above it is ignored, and a boot image placed there stops the boot with `boot: error 27`.
+13. **W^X without exceptions.** `mmap`, `mprotect` and ELF segments that ask for write and execute together are refused (EACCES, or a failed exec).
+14. **ENOSYS is one shared path** that logs the number, so an unsupported program says what it lacks. Fixed answers are listed as stubs in `COMPAT_MATRIX.md`.
+15. **Large reservations.** One mapping may reserve at most 8 times the RAM size, so a single call cannot fill memory with page tables.
+16. **stdout and stderr share the serial console.** `scripts/smoke.sh` logs them together, with the exit status and ENOSYS trace next to them.
+17. **Size.** `-Oz`, internalised IR, section GC, ICF, no trap-site strings, and 16-byte file alignment (the PVH loader copies segments, so page-aligned file offsets are padding).

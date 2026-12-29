@@ -1,8 +1,39 @@
 # Agent state
 
+All four milestones are done. Next step: none required; the natural follow-up is dynamic linking (see `BLOCKERS.md`).
+
+## Milestones and size gate (bytes)
+
 | Milestone | Status | text | data | bss | kernel.elf |
 |---|---|---|---|---|---|
 | 1 boot handoff | done | 2540 | 184 | 131584 | 13032 |
+| 2 kernel primitives + 3 ELF loader and syscalls (one commit) | done | 26313 | 184 | 131584 | 37608 |
+| 2 host fakes and fuzzing | done | 26786 | 184 | 131584 | 29416 |
+| 4 smoke harness and audit | done | 26786 | 184 | 131584 | 29416 |
 
-Last passing: `scripts/test.sh` (10/10), `scripts/build.sh`, `scripts/run.sh`.
-Next: VFS + processes + syscall dispatch (milestone 2).
+Growth after 1 is the whole VFS, process, signal, loader and syscall layer. The host-test work added 473 bytes: the munmap/mprotect fix and the reservation limit. The file shrank because file offsets are no longer page-aligned. BSS is stacks, boot page tables and kernel state.
+
+## Last verification
+
+| Command | Result |
+|---|---|
+| `scripts/test.sh` | `blood check` ok; 22 of 22 tests passed |
+| `scripts/build.sh` | ok, sizes above |
+| `scripts/image.sh` | ok |
+| `scripts/smoke.sh` | 13 of 13 cases ok (about 1 s); logs in `build/smoke/` |
+| All of the above after `scripts/setup.sh` in a fresh clone | ok, 50 s |
+
+Smoke cases: echo, nologin, ls, cat, uname, pwd, a failing command, a missing init, `sh /etc/rc` on `qemu64`, on `max`, with 32 MiB and with 1 GiB, and the refusal of a boot image above 1 GiB. `sh /etc/rc` includes `tests/abi.c` (92 checks, 0 failed).
+
+## Bring-up log
+
+1. PVH entry, page tables, descriptors, serial and Blood `kboot`, by rewriting `--emit ir` output for freestanding use.
+2. Frame allocator, page tables as VMA list, processes, ramfs/devfs/pipes, table of syscalls.
+3. Static FreeBSD ELF loader, start-up stack, signals. First the unmodified release `nologin`, then `echo`, `ls`, `cat`, and `sh` running a full script.
+4. ABI fixture found and fixed: `kill(pid, 0)` and `sigaction(0)` underflow, missing `AMD64_SET_TLSBASE`, `break` return value, indirect syscalls, `sigsuspend`, short pipe writes.
+5. Host fuzzing found that `munmap`/`mprotect` over a huge range froze the kernel. Fixed by skipping missing page tables a level at a time.
+6. A boot image above 1 GiB now gives `boot: error 27`.
+
+## Active blockers
+
+None for the milestones. Limits and remaining work: `BLOCKERS.md`, `COMPAT_MATRIX.md`.
