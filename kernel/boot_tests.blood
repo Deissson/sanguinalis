@@ -1,0 +1,32 @@
+namespace kernel
+
+fn t_info(mut ram: Vec<u8>, initrd: u64) {
+    wr(mut ram, 0x100, 0x336ec578, 8)
+    wr(mut ram, 0x10c, if initrd != 0 { 1 } else { 0 }, 4)
+    wr(mut ram, 0x110, 0x200, 8)
+    wr(mut ram, 0x118, 0x300, 8)
+    wr(mut ram, 0x128, 0x400, 8)
+    wr(mut ram, 0x130, 2, 4)
+    wr(mut ram, 0x200, initrd, 8)
+    wr(mut ram, 0x208, 0x123, 8)
+    wr(mut ram, 0x300, 0x6968, 8)
+    // reserved [0, 0x800), usable [0x800, 0x9000)
+    wr(mut ram, 0x400, 0, 8); wr(mut ram, 0x408, 0x800, 8); wr(mut ram, 0x410, 2, 4)
+    wr(mut ram, 0x418, 0x800, 8); wr(mut ram, 0x420, 0x8800, 8); wr(mut ram, 0x428, 1, 4)
+}
+
+test "boot_info finds usable memory, the command line and the initrd" {
+    let ram = Vec.filled<u8>(0x10000, 0)
+    t_info(mut ram, 0x7000)
+    let b = boot_info(ram, 0x100, 0x2000)?
+    assert b.end == 0x7000 && b.initrd == 0x7000 && b.initrd_len == 0x123 && b.cmd == 0x300 && b.cmd_len == 2
+    t_info(mut ram, 0)
+    assert boot_info(ram, 0x100, 0x2000)?.end == 0x9000
+}
+
+test "boot_info refuses a bad magic or no memory" {
+    let ram = Vec.filled<u8>(0x10000, 0)
+    assert (try boot_info(ram, 0x100, 0x2000)) is .Err(Errno { e: 22 })
+    t_info(mut ram, 0)
+    assert (try boot_info(ram, 0x100, 0x9000)) is .Err(Errno { e: 12 })
+}

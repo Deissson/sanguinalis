@@ -1,0 +1,42 @@
+/// Entry points called from boot.S.
+namespace kernel
+
+@repr(C) struct Kernel { tf: [u64; 22], x: u64 }
+
+@c_fn("kboot", signal_safe: true)
+fn kboot(mut k: Kernel, mut ram: [u8], info: u64, free_from: u64) needs { Hw } {
+    let b = boot_info(ram, info, free_from) ?? Boot { end: 0, initrd: 0, initrd_len: 0, cmd: 0, cmd_len: 0 }
+    puts(b"sanguinalis: ram ")
+    hex(free_from)
+    Hw.putc(45)
+    hex(b.end)
+    puts(b" initrd ")
+    hex(b.initrd_len)
+    puts(b"\ncmdline: ")
+    puts(ram[b.cmd..b.cmd + b.cmd_len])
+    puts(b"\n")
+    Hw.exit(0)
+}
+
+@c_fn("ktrap", signal_safe: true)
+fn ktrap(mut k: Kernel, mut ram: [u8]) needs { Hw } { k.x = ram[0].to_u64() }
+
+@c_fn("kpanic", signal_safe: true)
+fn kpanic(vec: u32, pc: u64) needs { Hw } {
+    puts(b"panic ")
+    hex(vec.to_u64())
+    Hw.putc(32)
+    hex(pc)
+    Hw.exit(99)
+}
+
+/// Host-side anchor only: it makes the entry points reachable for `--emit ir` and is never linked.
+pub fn main() {
+    provide { Hw } {
+        let k = Kernel { tf: [0; 22], x: 0 }
+        let ram: [u8; 8] = [0; 8]
+        kboot(mut k, mut ram, 0, 0)
+        ktrap(mut k, mut ram)
+        kpanic(0, 0)
+    }
+}

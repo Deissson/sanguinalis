@@ -1,0 +1,23 @@
+/// The only hardware surface: everything else in the kernel is checked Blood over slices.
+namespace kernel
+
+extern service Hw {
+    fn putc(c: u8) = "hw_putc";
+    fn getc() -> i32 = "hw_getc";
+    fn exit(code: u8) = "hw_exit";
+    fn cr3(pa: u64) = "hw_cr3";
+    fn fsbase() -> u64 = "hw_fsbase";
+    fn set_fsbase(v: u64) = "hw_set_fsbase";
+    fn fpu_save(@ptr mut area: [u8]) = "hw_fpu_save";
+    fn fpu_load(@ptr area: [u8]) = "hw_fpu_load";
+    fn tsc() -> u64 = "hw_tsc";
+}
+
+fn puts(s: [u8]) needs { Hw } { for c in s { Hw.putc(c) } }
+
+fn hex(v: u64) needs { Hw } {
+    for i in 0..16u64 {
+        let d = (v >> (60 - i * 4)).to_u8() & 15
+        Hw.putc(if d < 10 { 48 + d } else { 87 + d })
+    }
+}

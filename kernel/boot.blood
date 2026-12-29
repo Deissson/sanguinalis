@@ -1,0 +1,26 @@
+/// PVH `hvm_start_info` parsing (Xen docs/misc/pvh.pandoc layout).
+namespace kernel
+
+@derive(Copy) struct Boot { end: u64, initrd: u64, initrd_len: u64, cmd: u64, cmd_len: u64 }
+
+/// `at` is the physical start of usable memory after the kernel. RAM ends at the first of: the
+/// containing usable region, the 1 GiB window, or an initrd placed above the kernel.
+fn boot_info(ram: [u8], info: u64, at: u64) -> Boot fails { Errno } {
+    let b = Boot { end: 0, initrd: 0, initrd_len: 0, cmd: r64(ram, info + 24), cmd_len: 0 }
+    if r32(ram, info) != 0x336ec578 { fail Errno { e: EINVAL } }
+    let map = r64(ram, info + 40)
+    for i in 0..r32(ram, info + 48) {
+        let base = r64(ram, map + i * 24)
+        let end = base + r64(ram, map + i * 24 + 8)
+        if r32(ram, map + i * 24 + 16) == 1 && base <= at && at < end { b.end = std.num.min(end, ram.len()) & ADDR }
+    }
+    if r32(ram, info + 12) != 0 {
+        let m = r64(ram, info + 16)
+        b.initrd = r64(ram, m)
+        b.initrd_len = r64(ram, m + 8)
+        if b.initrd >= at { b.end = std.num.min(b.end, b.initrd & ADDR) }
+    }
+    if b.end <= at { fail Errno { e: ENOMEM } }
+    while b.cmd != 0 && ram[b.cmd + b.cmd_len] != 0 { b.cmd_len = b.cmd_len + 1 }
+    b
+}

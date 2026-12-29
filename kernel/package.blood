@@ -1,0 +1,5 @@
+Package {
+    name: "kernel"
+    entry: "kernel.main"
+    ffi: Ffi { symbols: ["hw_*", "kboot", "ktrap", "kpanic"] }
+}
